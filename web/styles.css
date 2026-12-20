@@ -893,6 +893,11 @@ select:focus {
   text-transform: uppercase;
 }
 
+.device-warning {
+  color: var(--warn);
+  font-weight: 800;
+}
+
 .pill {
   border-radius: 999px;
   min-width: 72px;
@@ -1719,13 +1724,34 @@ body.score-focus .score-scroller {
   height: 100%;
 }
 
+/* With notes on the page, the offline banner scrolls away with the page instead
+   of covering the top of the notes; the score bar has its own offline pill. */
+body:has(#scoreView:not([hidden]):not(.is-collapsed)) #connectionBanner {
+  position: static;
+}
+
+/* The notes stay readable while the room is away: the score bar's own
+   "Offline – reconnecting" pill says so, the band keeps playing and the cursor
+   keeps running on its last start. The other banners shrink to a strip at the
+   bottom. `top: auto` matters: the base rule's sticky `top: 0` would otherwise
+   stretch the fixed banner over the whole height of the notes. */
+body.score-focus #connectionBanner {
+  display: none !important;
+}
+
 body.score-focus .connection-banner {
   position: fixed;
   z-index: 10;
+  top: auto;
   right: 12px;
   bottom: 12px;
   left: auto;
-  max-width: 60vw;
+  max-width: min(60vw, 420px);
+  max-height: 25vh;
+  overflow: auto;
+  margin: 0;
+  border-radius: 8px;
+  font-size: 0.8rem;
 }
 
 .score-badge {

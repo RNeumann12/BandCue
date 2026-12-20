@@ -20,7 +20,7 @@
 - The MuseScore helper exports the setlist's MuseScore songs with MuseScore itself (pages and
   timing, each instrument on its own, guitar and bass as notes and as tab) and uploads them to the
   coordinator, which keeps them in
-  `.bandcue-scores/` (200 MB, `BANDCUE_SCORE_STORE_MB`). `--no-score-export` turns it off. The host
+  `.bandcue-scores/` (1 GB, `BANDCUE_SCORE_STORE_MB`). `--no-score-export` turns it off. The host
   setlist shows per song whether its notes are ready.
 - **Notes from Songsterr.** The extension's *Import notes from Songsterr* (needs Songsterr Plus in
   that browser) takes Songsterr's own Guitar Pro download of each of the current song's Songsterr
@@ -48,6 +48,15 @@
 
 ### Fixed
 
+- **Losing the connection no longer hides the notes.** In *Notes only* the "Lost the connection"
+  banner stretched over the whole height of the notes while the band kept playing. The notes now
+  stay readable: the score bar's *Offline – reconnecting* pill says so, and on the room page the
+  banner scrolls away with the page instead of covering the top of the notes.
+- **Switching setlists keeps the current notes.** The coordinator's score store grew from 200 MB to
+  1 GB. At 200 MB, loading another setlist evicted the first one's exports, and when a laptop with
+  an older BandCue then re-exported them, the band read the old look again (drums split into hands
+  up / feet down, with rests in the kick voice). The room page now also marks such a laptop:
+  *Old BandCue … Update BandCue on this computer.*
 - **Play no longer needs a desktop adapter.** A room of only the host and companions (phones,
   tablets reading the score view) can now start a song: the room's clock, count-in and score cursor
   run without MuseScore or Songsterr attached. The coordinator always accepted such a Play; only

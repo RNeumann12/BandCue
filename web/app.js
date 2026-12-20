@@ -1290,6 +1290,7 @@ function createDeviceCard(key) {
     <span class="small" data-device-tempo></span>
     <span class="small" data-device-command></span>
     <span class="small" data-device-clock></span>
+    <span class="small device-warning" data-device-outdated></span>
   `;
   return card;
 }
@@ -1322,6 +1323,10 @@ function updateDeviceCard(card, device) {
   setDeviceLine(card, "[data-device-tempo]", tempo);
   setDeviceLine(card, "[data-device-command]", command);
   setDeviceLine(card, "[data-device-clock]", clock);
+  setDeviceLine(card, "[data-device-outdated]", device.outdatedExporter
+    ? `Old BandCue: its notes use exporter v${device.outdatedExporter.version}, the room has seen v${device.outdatedExporter.newest}. ` +
+      "Update BandCue on this computer, or its old-looking notes are served whenever no newer export is stored."
+    : "");
 
   const badgeElement = card.querySelector("[data-device-badge]");
   setText(badgeElement, badge.label);

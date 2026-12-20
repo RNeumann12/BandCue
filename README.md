@@ -568,7 +568,7 @@ drum part opens with a *Drum key* naming each line and notehead (Kick, Snare, Hi
 keeps the files and serves them with the MuseScore laptop switched off. Import again when the tab
 changes on Songsterr (the newer import replaces the older one). The imports travel with the
 setlist: *Export* writes them into the setlist file, and loading that file later brings them back
-(as long as the coordinator still has the files; it keeps 200 MB of scores).
+(as long as the coordinator still has the files; it keeps 1 GB of scores).
 
 **On the iPad:** add the companion page to the home screen (*Share › Add to Home Screen*) to start
 it full screen; the saved link keeps the room token. Set *Settings › Display & Brightness ›

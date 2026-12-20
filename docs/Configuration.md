@@ -49,7 +49,7 @@ The coordinator is configured entirely through environment variables.
 | `BANDCUE_STATE_FILE` | **`.bandcue-room.json`** | Where the tokens and room code are kept. The setlist and current song are saved next to it (`.bandcue-room.setlist.json`) and restored on start. Delete the first to rotate the tokens, the second to start with an empty setlist. |
 | `PUBLIC_HOST` | auto-detected LAN IP | The IP/host advertised in the room URL and QR code. |
 | `BANDCUE_SCORE_DIR` | **`.bandcue-scores/`** next to the state file | Where the score-view exports the MuseScore helper uploads are kept. Safe to delete; the helper uploads again. |
-| `BANDCUE_SCORE_STORE_MB` | **200** | Size budget of that folder. Beyond it, the scores used least recently are dropped. |
+| `BANDCUE_SCORE_STORE_MB` | **1024** | Size budget of that folder. Beyond it, the scores used least recently are dropped. |
 
 The room **code** is always randomly generated (6 hex chars) and can't be pinned.
 

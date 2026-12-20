@@ -2097,6 +2097,28 @@ describe("RoomController Songsterr score imports", () => {
     expect(state.currentScore).toMatchObject({ scoreId: NEW_LOCAL_ID, imports: [{ scoreId: DRUM_SCORE_ID }] });
     expect(state.setlist.songs[0]?.scoreImports?.[0]).toMatchObject({ scoreId: DRUM_SCORE_ID, exporterVersion: 6 });
     expect(JSON.stringify(persisted.at(-1))).toContain('"exporterVersion":6');
+    // The room page names the laptop that needs a BandCue update.
+    expect(state.clients.find((client) => client.id === oldLaptop.id)?.outdatedExporter).toEqual({ version: 0, newest: 6 });
+  });
+
+  it("marks a helper on an older exporter even when the newer exports are gone from the store", () => {
+    const { room, helper } = roomWithSong(new Set([LOCAL_ID]));
+    room.handleMessage(helper.id, {
+      type: "adapterStatus", app: "musescore", ready: true,
+      scores: [{ songId: "zombie", status: "ready", scoreId: LOCAL_ID, exporterVersion: 10 }]
+    }, 1020);
+    expect(room.getState(1020).clients.find((client) => client.id === helper.id)?.outdatedExporter).toBeUndefined();
+    room.removeClient(helper.id);
+    const oldLaptop = room.addClient(undefined, {
+      type: "clientHello", deviceName: "Band laptop", role: "desktop-adapter",
+      capabilities: [{ app: "musescore", canPlay: true, canStop: true }]
+    }, 1030);
+    room.handleMessage(oldLaptop.id, {
+      type: "adapterStatus", app: "musescore", ready: true,
+      scores: [{ songId: "zombie", status: "ready", scoreId: "c".repeat(32) }]
+    }, 1040);
+    expect(room.getState(1040).clients.find((client) => client.id === oldLaptop.id)?.outdatedExporter)
+      .toEqual({ version: 0, newest: 10 });
   });
 
   it("never lets a host's stale copy of an import bring back an older export", () => {

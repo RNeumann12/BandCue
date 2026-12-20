@@ -552,6 +552,12 @@ export interface RoomClientSummary {
   lastSeenAt: number;
   capabilities: AdapterCapability[];
   status?: Omit<AdapterStatus, "type">;
+  /**
+   * Set on a MuseScore helper whose exporter is older than one the room has
+   * already seen: that computer runs an old BandCue, and the notes it exports
+   * look the old way (served only while no newer export of a song is stored).
+   */
+  outdatedExporter?: { version: number; newest: number };
   clock?: {
     rttMs: number;
     offsetMs: number;

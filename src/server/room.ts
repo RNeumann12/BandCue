@@ -541,7 +541,7 @@ export class RoomController {
       type: "roomState",
       roomCode: this.roomCode,
       serverTime: now,
-      clients: [...this.clients.values()].map(({ socket: _socket, ...client }) => client),
+      clients: this.clientSummaries(),
       transport: this.transport,
       currentSong: this.currentSong,
       ...this.scoreState(now),
@@ -551,6 +551,38 @@ export class RoomController {
       companionUrl: this.companionUrl,
       hostUrl: this.hostUrl
     };
+  }
+
+  /** The room's devices, with every MuseScore helper on an old exporter marked. */
+  private clientSummaries(): RoomClientSummary[] {
+    const newest = this.newestExporterVersion();
+    return [...this.clients.values()].map(({ socket: _socket, ...client }) => {
+      const reports = this.scoreReports.get(client.id);
+      if (!reports?.length) {
+        return client;
+      }
+      const version = Math.max(...reports.map((report) => report.exporterVersion ?? 0));
+      return version < newest ? { ...client, outdatedExporter: { version, newest } } : client;
+    });
+  }
+
+  /** The newest exporter any helper reported or any remembered export was made with. */
+  private newestExporterVersion(): number {
+    let newest = 0;
+    for (const reports of this.scoreReports.values()) {
+      for (const report of reports) {
+        newest = Math.max(newest, report.exporterVersion ?? 0);
+      }
+    }
+    for (const remembered of this.rememberedScores.values()) {
+      newest = Math.max(newest, remembered.exporterVersion);
+    }
+    for (const song of this.setlist.songs) {
+      for (const entry of song.scoreImports ?? []) {
+        newest = Math.max(newest, exporterVersionOf(entry));
+      }
+    }
+    return newest;
   }
 
   /**

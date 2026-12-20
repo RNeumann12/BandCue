@@ -15,7 +15,10 @@ export const SCORE_ID_PATTERN = /^[a-f0-9]{16,64}$/;
 const FILE_NAME_PATTERN = /^(manifest\.json|source\.gp|[a-z0-9][a-z0-9_-]{0,60}\.timing\.json|[a-z0-9][a-z0-9_-]{0,60}\.svg)$/;
 const GZIP_MAGIC = [0x1f, 0x8b];
 export const DEFAULT_MAX_FILE_BYTES = 32 * 1024 * 1024;
-export const DEFAULT_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
+// Room for two or three setlists: a song with a Songsterr import takes 5-15 MB of
+// SVGs, and a band switching between setlists should find the newest exports of
+// the other one still there, not fall back to whatever an old laptop re-exports.
+export const DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 
 export interface ScoreStoreOptions {
   maxFileBytes?: number;

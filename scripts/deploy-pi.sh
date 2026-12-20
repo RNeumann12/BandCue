@@ -26,7 +26,7 @@
 # this script, so redeploys keep the same links, QR code, and setlist. Delete
 # the first on the Pi to rotate the tokens, the second to start with an empty
 # setlist. The score-view exports the MuseScore helper uploads live in
-# ~/APP_DIR/.bandcue-scores/ (capped at 200 MB, BANDCUE_SCORE_STORE_MB); they are
+# ~/APP_DIR/.bandcue-scores/ (capped at 1 GB, BANDCUE_SCORE_STORE_MB); they are
 # not shipped either, and a redeploy keeps them. The host link is in the service log:
 #     ssh bandcue-pi-mdns 'journalctl -u bandcue | grep "Host controls" | tail -1'
 set -euo pipefail
