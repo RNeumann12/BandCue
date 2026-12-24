@@ -385,7 +385,7 @@ server.on("upgrade", (req, socket, head) => {
     if (isHostToken) {
       hostSockets.add(ws);
     }
-    wss.emit("connection", ws);
+    wss.emit("connection", ws, req);
   });
 });
 
@@ -412,7 +412,7 @@ const wsPingTimer = setInterval(() => {
 }, WS_PING_INTERVAL_MS);
 wsPingTimer.unref?.();
 
-wss.on("connection", (socket) => {
+wss.on("connection", (socket, request) => {
   let clientId: string | undefined;
   let rateWindowStart = 0;
   let rateCount = 0;
@@ -459,7 +459,10 @@ wss.on("connection", (socket) => {
       return;
     }
 
-    const client = room.addClient(socket, hello, undefined, { canHost: hostSockets.has(socket) });
+    const client = room.addClient(socket, hello, undefined, {
+      canHost: hostSockets.has(socket),
+      address: request.socket.remoteAddress
+    });
     clientId = client.id;
 
     socket.on("message", (messageRaw) => {

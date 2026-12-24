@@ -898,6 +898,50 @@ select:focus {
   font-weight: 800;
 }
 
+.device-remove,
+.remove-blocker {
+  justify-self: start;
+}
+
+.remove-blocker {
+  grid-column: 1 / -1;
+}
+
+.removed-devices {
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.removed-devices h3 {
+  margin: 0 0 4px;
+  font-size: 0.82rem;
+}
+
+.removed-devices ul {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.removed-devices li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.removed-devices li strong {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.removed-devices li button {
+  flex: none;
+}
+
 .pill {
   border-radius: 999px;
   min-width: 72px;

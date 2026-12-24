@@ -126,7 +126,9 @@ function renderState(state) {
   const connected = state?.connected;
   const stateLabel = connected ? "connected" : state?.connectionState || "not connected";
   const adapter = state?.status?.ready ? "Songsterr ready" : "Songsterr not found";
-  const detail = state?.status?.detail || state?.connectionDetail || "";
+  // Out of the room, how the Songsterr tab is doing is beside the point.
+  const removedByHost = state?.connectionState === "removed-by-host";
+  const detail = (!removedByHost && state?.status?.detail) || state?.connectionDetail || "";
   const command = state?.status?.lastCommand
     ? `Last command: ${state.status.lastCommand.action} ${state.status.lastCommand.status}.`
     : "";
@@ -140,7 +142,7 @@ function renderState(state) {
   roomSummary.textContent = connected && state?.currentSongTitle ? `Song: ${state.currentSongTitle}` : "";
   roomSummary.hidden = !roomSummary.textContent;
   document.body.dataset.connected = String(Boolean(connected));
-  connectionDot.dataset.state = connected ? "connected" : disconnectedByUser ? "off" : stateLabel;
+  connectionDot.dataset.state = connected ? "connected" : disconnectedByUser ? "off" : removedByHost ? "error" : stateLabel;
   adapterState.textContent = adapter;
   statusEl.textContent = detail || "No connection detail yet.";
   commandState.textContent = command;

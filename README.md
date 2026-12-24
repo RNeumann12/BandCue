@@ -302,8 +302,10 @@ accepted, preventing accidental double starts. The host picks a control mode:
 that plays the current song is ready *and* has finished syncing its clock — a device that just
 (re)connected needs about a second. A device whose app the song does not use (MuseScore during a
 Songsterr-only song) never blocks. The host warning names the device being waited for. If one
-member's device is broken for the evening, disconnect it or tick **Start without devices that are
-not ready** to start with whoever is ready.
+member's device is broken for the evening, press **Remove … from the room** under that line (or
+**Remove** on its card under *Devices*), or tick **Start without devices that are not ready** to
+start with whoever is ready. A removed device stays out, also when it reconnects by itself, until
+you press **Let back in** under *Devices* or restart the coordinator.
 
 ### Timing Calibration
 

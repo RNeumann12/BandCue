@@ -245,6 +245,7 @@
           <kbd>Ctrl+Alt+T</kbd> Auto-start
         </div>
         <p class="host-warning" id="hostWarning"></p>
+        <button class="secondary compact remove-blocker" id="removeBlockerButton" type="button" hidden></button>
         <details class="recent-messages" id="recentMessages" hidden>
           <summary>Recent messages</summary>
           <ul id="recentMessagesList"></ul>
@@ -375,6 +376,11 @@
             <button class="secondary compact" id="deviceNameSaveButton" type="submit">Rename</button>
           </form>
           <div id="devices" class="devices"></div>
+          <div class="removed-devices" id="removedDevices" hidden>
+            <h3>Removed from the room</h3>
+            <p class="small">They stay out, also when they reconnect, until you let them back in or the coordinator restarts.</p>
+            <ul id="removedDeviceList"></ul>
+          </div>
         </article>
 
         <article class="panel timing-panel" id="timingPanel" hidden>

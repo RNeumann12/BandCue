@@ -12,6 +12,7 @@ import type {
   ExternalCue,
   OpenSongCommand,
   OpenSongRequest,
+  RemovedDevice,
   RoomClientSummary,
   RoomState,
   ScoreImportJob,
@@ -63,6 +64,13 @@ import {
 
 interface RoomClient extends RoomClientSummary {
   socket?: WebSocket;
+  /** The device's network address, only used to recognise it when it returns. */
+  address?: string;
+}
+
+/** A device the host took out of the room, and how to recognise it. */
+interface RemovedDeviceEntry extends Omit<RemovedDevice, "connected"> {
+  key: string;
 }
 
 // The adapter converts the Windows input time with a continuously blended clock
@@ -93,6 +101,8 @@ const LIVENESS_SWEEP_INTERVAL_MS = 4_000;
 export const MAX_SETLIST_SONGS = 500;
 const MAX_SCORE_IMPORT_JOBS = 20;
 const MAX_CLIENT_ERROR_LOGS = 5;
+const DEVICE_REMOVED_MESSAGE =
+  "The host removed this device from the room. The host page can let it back in, under Devices.";
 
 /**
  * What the coordinator keeps across restarts: the setlist and the current song.
@@ -120,6 +130,15 @@ interface RememberedScore {
 
 export class RoomController {
   private readonly clients = new Map<string, RoomClient>();
+  /** Devices the host took out of the room, by entry id. Not kept across restarts. */
+  private readonly removedDevices = new Map<string, RemovedDeviceEntry>();
+  /**
+   * Removed devices that are connected all the same: players reconnect on their
+   * own within seconds, so turning them away would only make them knock again
+   * and again. They are not part of the room -- no commands, no room state,
+   * nothing waits for them -- and come back at once when the host allows it.
+   */
+  private readonly waitingClients = new Map<string, RoomClient>();
   private readonly recentClockByClientKey = new Map<string, RecentClock>();
   private transport: TransportState = {
     status: "stopped",
@@ -191,12 +210,15 @@ export class RoomController {
    * @param options.canHost whether this connection carried the host token. A
    * client asking to be the host without it joins as a companion: it still sees
    * the room, but cannot run the transport or change the setlist.
+   * @param options.address where the connection comes from. Two devices often
+   * share a default name ("Songsterr (Windows)"); the address tells apart the
+   * one the host removed.
    */
   addClient(
     socket: WebSocket | undefined,
     hello: ClientHello,
     now = this.now(),
-    options: { canHost?: boolean } = {}
+    options: { canHost?: boolean; address?: string } = {}
   ): RoomClient {
     const deniedHost = hello.role === "host" && options.canHost === false;
     const role = deniedHost ? "companion" : hello.role;
@@ -214,10 +236,12 @@ export class RoomController {
       // and restoring the old count would show the host a device as synced
       // while it is still measuring its offset.
       clock: recentClock ? { ...recentClock, sampleCount: 0 } : undefined,
-      socket
+      socket,
+      address: options.address
     };
 
-    this.clients.set(client.id, client);
+    const removed = this.removedEntryFor(client);
+    (removed ? this.waitingClients : this.clients).set(client.id, client);
     this.send(client, {
       type: "serverHello",
       clientId: client.id,
@@ -231,6 +255,9 @@ export class RoomController {
         type: "error",
         message: "This link joins the room but cannot control it. Open the host link the coordinator prints (\"Host controls\")."
       });
+    }
+    if (removed) {
+      this.send(client, { type: "deviceRemoved", message: DEVICE_REMOVED_MESSAGE });
     }
     this.broadcastState();
 
@@ -252,6 +279,7 @@ export class RoomController {
    */
   removeClient(clientId: string): void {
     this.clients.delete(clientId);
+    this.waitingClients.delete(clientId);
     this.clientErrorCounts.delete(clientId);
     this.scoreReports.delete(clientId);
     this.outdatedExporterLogged.delete(clientId);
@@ -266,17 +294,11 @@ export class RoomController {
    * alone: a device falling off the Wi-Fi is not a reason to stop the band.
    */
   sweepIdleClients(now = this.now()): void {
-    const staleIds: string[] = [];
-    for (const [id, client] of this.clients) {
-      if (now - client.lastSeenAt > CLIENT_IDLE_TIMEOUT_MS) {
-        staleIds.push(id);
-      }
-    }
+    const stale = [...this.clients.values(), ...this.waitingClients.values()]
+      .filter((client) => now - client.lastSeenAt > CLIENT_IDLE_TIMEOUT_MS);
 
-    for (const id of staleIds) {
-      const socket = this.clients.get(id)?.socket as
-        | (WebSocket & { terminate?: () => void })
-        | undefined;
+    for (const { id, socket: staleSocket } of stale) {
+      const socket = staleSocket as (WebSocket & { terminate?: () => void }) | undefined;
       if (socket && typeof socket.terminate === "function") {
         try {
           socket.terminate();
@@ -294,7 +316,7 @@ export class RoomController {
    * timers are throttled but whose connection is perfectly healthy.
    */
   markAlive(clientId: string, now = this.now()): void {
-    const client = this.clients.get(clientId);
+    const client = this.clients.get(clientId) ?? this.waitingClients.get(clientId);
     if (client) {
       client.lastSeenAt = now;
     }
@@ -317,6 +339,12 @@ export class RoomController {
   }
 
   handleMessage(clientId: string, message: ClientMessage, now = this.now()): void {
+    const waiting = this.waitingClients.get(clientId);
+    if (waiting) {
+      this.handleWaitingMessage(waiting, message, now);
+      return;
+    }
+
     const client = this.clients.get(clientId);
     if (!client) {
       return;
@@ -325,12 +353,7 @@ export class RoomController {
     client.lastSeenAt = now;
 
     if (message.type === "clockSync") {
-      this.send(client, {
-        type: "clockSyncResult",
-        clientSentAt: message.clientSentAt,
-        serverReceivedAt: now,
-        serverSentAt: this.now()
-      });
+      this.answerClockSync(client, message.clientSentAt, now);
       return;
     }
 
@@ -389,8 +412,149 @@ export class RoomController {
       return;
     }
 
+    if (message.type === "removeDevice") {
+      this.removeDevice(client, message.clientId, now);
+      return;
+    }
+
+    if (message.type === "readmitDevice") {
+      this.readmitDevice(client, message.removedId, now);
+      return;
+    }
+
     if (message.type === "clientError") {
       this.logClientError(client, message.message);
+    }
+  }
+
+  private answerClockSync(client: RoomClient, clientSentAt: number, now: number): void {
+    this.send(client, {
+      type: "clockSyncResult",
+      clientSentAt,
+      serverReceivedAt: now,
+      serverSentAt: this.now()
+    });
+  }
+
+  /**
+   * Takes a device out of the room for the host. Disconnecting it would not do:
+   * the extension and the MuseScore helper reconnect by themselves within
+   * seconds. So the room remembers the device and keeps it outside, where it
+   * can neither hold Play up nor be started.
+   */
+  private removeDevice(host: RoomClient, targetId: string, now: number): void {
+    if (host.role !== "host") {
+      this.send(host, { type: "error", message: "Only a host can remove a device from the room." });
+      return;
+    }
+    const target = this.clients.get(targetId);
+    if (!target) {
+      this.send(host, { type: "error", message: "That device is no longer connected." });
+      return;
+    }
+    if (target.role === "host") {
+      // Host pages share a name, so the host could lock itself out for good.
+      this.send(host, { type: "error", message: "A host page cannot be removed. Close it on that device." });
+      return;
+    }
+
+    const key = removalKey(target);
+    const entry: RemovedDeviceEntry = {
+      id: randomUUID(),
+      key,
+      deviceName: target.deviceName,
+      role: target.role,
+      apps: [...new Set(target.capabilities.map((capability) => capability.app))],
+      removedAt: now
+    };
+    this.removedDevices.set(entry.id, entry);
+    // The same device can be connected twice, e.g. two tabs of one tablet.
+    for (const client of [...this.clients.values()].filter((candidate) => removalKey(candidate) === key)) {
+      this.stopLeavingPlayer(client, now);
+      this.clients.delete(client.id);
+      this.waitingClients.set(client.id, client);
+      this.send(client, { type: "deviceRemoved", message: DEVICE_REMOVED_MESSAGE });
+    }
+    console.log(`[room] "${target.deviceName}" was removed by the host.`);
+    if (this.transport.status === "running" && this.shouldStopFromPlaybackEnd()) {
+      // It was the only player still going after the others reached the end.
+      this.schedulePlaybackEndStop(now);
+    }
+    this.broadcastState();
+  }
+
+  /**
+   * A player that leaves during a song would play on by itself, with nobody
+   * able to stop it from the room. The number is the one the room's own Stop of
+   * this run will have, so the device never takes it for an old command.
+   */
+  private stopLeavingPlayer(client: RoomClient, now: number): void {
+    if (client.role !== "desktop-adapter" || this.transport.status === "stopped" || !this.playsRunSong(client)) {
+      return;
+    }
+    this.send(client, {
+      type: "transportCommand",
+      action: "stop",
+      leaderId: this.transport.leaderId ?? client.id,
+      sequenceId: this.transport.sequenceId + 1,
+      scheduledServerTime: now,
+      resetBeforePlay: false,
+      currentSong: this.currentSong,
+      manualOffsetMs: client.clock?.manualOffsetMs
+    });
+  }
+
+  private readmitDevice(host: RoomClient, removedId: string, now: number): void {
+    if (host.role !== "host") {
+      this.send(host, { type: "error", message: "Only a host can let a device back into the room." });
+      return;
+    }
+    const entry = this.removedDevices.get(removedId);
+    if (!entry) {
+      // Two host pages, both pressed it: nothing left to do.
+      return;
+    }
+    this.removedDevices.delete(removedId);
+    for (const client of [...this.waitingClients.values()].filter((candidate) => removalKey(candidate) === entry.key)) {
+      this.waitingClients.delete(client.id);
+      this.clients.set(client.id, client);
+      const scores = this.scoreReports.get(client.id);
+      if (scores) {
+        this.adoptImportExports(client.id, scores, now);
+      }
+    }
+    console.log(`[room] "${entry.deviceName}" was let back in by the host.`);
+    this.broadcastState();
+  }
+
+  private removedEntryFor(client: RoomClient): RemovedDeviceEntry | undefined {
+    if (client.role === "host") {
+      return undefined;
+    }
+    const key = removalKey(client);
+    return [...this.removedDevices.values()].find((entry) => entry.key === key);
+  }
+
+  /**
+   * A removed device keeps its clock and its own status current, because it only
+   * reports changes: without them it would come back as "not ready" and hold the
+   * band up at once. Everything else it asks for is turned down.
+   */
+  private handleWaitingMessage(client: RoomClient, message: ClientMessage, now: number): void {
+    client.lastSeenAt = now;
+    if (message.type === "clockSync") {
+      this.answerClockSync(client, message.clientSentAt, now);
+    } else if (message.type === "clockStatus") {
+      const { rttMs, offsetMs, jitterMs, sampleCount } = message;
+      client.clock = { ...client.clock, rttMs, offsetMs, jitterMs, sampleCount };
+    } else if (message.type === "adapterStatus") {
+      client.status = nextAdapterStatus(client.status, message);
+      const scores = scoreReportsFrom(client, message);
+      if (scores) {
+        this.scoreReports.set(client.id, scores);
+      }
+    } else if (message.type === "transportRequest") {
+      this.send(client, { type: "error", message: DEVICE_REMOVED_MESSAGE });
     }
   }
 
@@ -553,15 +717,24 @@ export class RoomController {
       scoreImportJobs: this.scoreImportJobState(),
       setlist: this.setlist,
       safety: this.safety,
+      ...(this.removedDevices.size ? { removedDevices: this.removedDeviceState() } : {}),
       companionUrl: this.companionUrl,
       hostUrl: this.hostUrl
     };
   }
 
+  private removedDeviceState(): RemovedDevice[] {
+    const waitingKeys = new Set([...this.waitingClients.values()].map(removalKey));
+    return [...this.removedDevices.values()].map(({ key, ...device }) => ({
+      ...device,
+      connected: waitingKeys.has(key)
+    }));
+  }
+
   /** The room's devices, with every MuseScore helper on an old exporter marked. */
   private clientSummaries(): RoomClientSummary[] {
     const newest = this.newestExporterVersion();
-    return [...this.clients.values()].map(({ socket: _socket, ...client }) => {
+    return [...this.clients.values()].map(({ socket: _socket, address: _address, ...client }) => {
       const reports = this.scoreReports.get(client.id);
       if (!reports?.length) {
         return client;
@@ -647,9 +820,13 @@ export class RoomController {
     return ids;
   }
 
-  /** Only connected desktop adapters may upload score-view exports. */
+  /**
+   * Only connected desktop adapters may upload score-view exports. One the host
+   * took out of the room still may: its notes are good even if its playback is not.
+   */
   isDesktopAdapter(clientId: string | undefined): boolean {
-    return Boolean(clientId && this.clients.get(clientId)?.role === "desktop-adapter");
+    const client = clientId ? this.clients.get(clientId) ?? this.waitingClients.get(clientId) : undefined;
+    return client?.role === "desktop-adapter";
   }
 
   /**
@@ -929,33 +1106,12 @@ export class RoomController {
       return;
     }
 
-    const nextStatus = {
-      ...client.status,
-      ready: status.ready,
-      app: status.app,
-      state: status.state ?? (status.ready ? "ready" : "not-ready"),
-      playback: status.playback ?? client.status?.playback,
-      playbackDetail: sanitizeStatusText(status.playbackDetail, client.status?.playbackDetail, 500),
-      title: sanitizeStatusText(status.title, client.status?.title, 140),
-      source: trimText(status.source ?? client.status?.source ?? "", 500) || undefined,
-      durationMs: sanitizeDurationMs(status.durationMs) ?? client.status?.durationMs,
-      durationSource: sanitizeDurationSource(status.durationSource) ?? client.status?.durationSource,
-      catalog: sanitizeCatalog(status.catalog) ?? client.status?.catalog,
-      songMatch: sanitizeSongMatch(status.songMatch) ?? client.status?.songMatch,
-      detail: sanitizeStatusText(status.detail, client.status?.detail, 500),
-      requiredLeadMs: sanitizeRequiredLeadMs(status.requiredLeadMs) ?? client.status?.requiredLeadMs,
-      tempo: status.tempo ? sanitizeTempoStatus(status.tempo) : client.status?.tempo,
-      lastCommand: status.lastCommand
-        ? sanitizeLastCommand(status.lastCommand)
-        : client.status?.lastCommand
-    };
+    const nextStatus = nextAdapterStatus(client.status, status);
     const songDurationChanged = this.applyAdapterDurationToCurrentSong(client, nextStatus, now);
     let statusChanged = JSON.stringify(client.status ?? null) !== JSON.stringify(nextStatus);
     // Kept out of the client summary: the room condenses it into
     // currentScore/setlistScores instead of rebroadcasting every helper's list.
-    const scores = status.app === "musescore" && client.role === "desktop-adapter"
-      ? sanitizeScoreReports(status.scores)
-      : undefined;
+    const scores = scoreReportsFrom(client, status);
     if (scores && JSON.stringify(scores) !== JSON.stringify(this.scoreReports.get(clientId) ?? null)) {
       this.scoreReports.set(clientId, scores);
       this.adoptImportExports(clientId, scores, now);
@@ -2176,6 +2332,44 @@ function normalizeSongIdentity(value: string): string {
 
 function trimText(value: string, maxLength: number): string {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+
+/** An adapter's status after a report: what it left out keeps its last value. */
+function nextAdapterStatus(
+  previous: RoomClientSummary["status"],
+  status: AdapterStatus
+): NonNullable<RoomClientSummary["status"]> {
+  return {
+    ...previous,
+    ready: status.ready,
+    app: status.app,
+    state: status.state ?? (status.ready ? "ready" : "not-ready"),
+    playback: status.playback ?? previous?.playback,
+    playbackDetail: sanitizeStatusText(status.playbackDetail, previous?.playbackDetail, 500),
+    title: sanitizeStatusText(status.title, previous?.title, 140),
+    source: trimText(status.source ?? previous?.source ?? "", 500) || undefined,
+    durationMs: sanitizeDurationMs(status.durationMs) ?? previous?.durationMs,
+    durationSource: sanitizeDurationSource(status.durationSource) ?? previous?.durationSource,
+    catalog: sanitizeCatalog(status.catalog) ?? previous?.catalog,
+    songMatch: sanitizeSongMatch(status.songMatch) ?? previous?.songMatch,
+    detail: sanitizeStatusText(status.detail, previous?.detail, 500),
+    requiredLeadMs: sanitizeRequiredLeadMs(status.requiredLeadMs) ?? previous?.requiredLeadMs,
+    tempo: status.tempo ? sanitizeTempoStatus(status.tempo) : previous?.tempo,
+    lastCommand: status.lastCommand
+      ? sanitizeLastCommand(status.lastCommand)
+      : previous?.lastCommand
+  };
+}
+
+function scoreReportsFrom(client: RoomClientSummary, status: AdapterStatus): ScoreExportReport[] | undefined {
+  return status.app === "musescore" && client.role === "desktop-adapter"
+    ? sanitizeScoreReports(status.scores)
+    : undefined;
+}
+
+/** The same device again: its name, role and apps, from the same address. */
+function removalKey(client: RoomClient): string {
+  return `${clientKeyFromSummary(client)}@${client.address?.replace(/^::ffff:/, "") ?? ""}`;
 }
 
 function clientKeyFromHello(hello: ClientHello): string {

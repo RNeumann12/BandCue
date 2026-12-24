@@ -4,6 +4,13 @@
 
 ### Added
 
+- **The host can remove a device from the room.** A computer that joined by itself and does not
+  work no longer holds the band's Play up. When Play waits for a device, *Remove … from the room*
+  stands right under the reason; every device card has *Remove*, too. A removed device stays out,
+  also when it reconnects by itself, until the host presses *Let back in* under Devices or the
+  coordinator restarts. A player taken out during a song is stopped first, and the extension's
+  popup, the MuseScore helper and the companion page say what happened. Works with extensions that
+  have not been updated yet.
 - **Score view: drums read like Songsterr, with a drum key.** Imported drum parts now have every
   stem down, so drums played together share one stem and beams run below the staff (they were
   split into hands up / feet down before). Every drum part opens with a *Drum key*: one note per

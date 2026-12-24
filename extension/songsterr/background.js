@@ -16,6 +16,9 @@ const CLOCK_WARMUP_INTERVAL_MS = 250;
 const CLOCK_STEADY_INTERVAL_MS = 1000;
 const CLOCK_OFFSET_JUMP_MS = 250;
 const CLOCK_OFFSET_SMOOTHING = 0.3;
+// The host took this browser out of the room. The connection stays open and the
+// next roomState means it is back in, so there is nothing to retry.
+let removedByHost = false;
 let connectionState = "not configured";
 let connectionDetail = "Enter the BandCue room code, port, or URL and click Connect";
 let clockTimer;
@@ -483,6 +486,7 @@ async function connect() {
   }
 
   socket.addEventListener("open", () => {
+    removedByHost = false;
     connectionState = "connected";
     connectionDetail = "Connected to BandCue coordinator";
     lastDeliveredStatusSignature = "";
@@ -573,7 +577,20 @@ async function connect() {
       return;
     }
 
+    if (message.type === "deviceRemoved") {
+      removedByHost = true;
+      currentRoomSong = undefined;
+      connectionState = "removed-by-host";
+      connectionDetail = message.message || "The host removed this device from the room.";
+      return;
+    }
+
     if (message.type === "roomState") {
+      if (removedByHost) {
+        removedByHost = false;
+        connectionState = "connected";
+        connectionDetail = "Connected to BandCue coordinator";
+      }
       currentRoomSong = message.currentSong?.song;
       followRoomTempo(message.transport);
       reconcileTransportFromRoomState(message);
@@ -2584,7 +2601,7 @@ function parseHostAndPort(value, defaultPort) {
 
 function getPopupState() {
   return {
-    connected: socket?.readyState === WebSocket.OPEN,
+    connected: socket?.readyState === WebSocket.OPEN && !removedByHost,
     connectionState,
     connectionDetail,
     roomInput,

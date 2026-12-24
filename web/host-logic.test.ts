@@ -38,6 +38,7 @@ import {
   mergeRoomScoreImports,
   parseDurationInput,
   playBlockedReason,
+  deviceHoldingPlay,
   startBlockers,
   previousSongIndex,
   sanitizeDurationMs,
@@ -431,6 +432,39 @@ describe("transport and safety decisions", () => {
 
     // The host can explicitly start with whoever is ready.
     expect(canHostPlay(armedStoppedState([readyAdapter(), notReady]), { allowPartialStart: true })).toBe(true);
+  });
+
+  it("names the device that holds Play up, so the host can remove it", () => {
+    const stuck = readyAdapter({
+      id: "pc",
+      deviceName: "Old PC",
+      status: { ready: false, app: "songsterr", detail: "No Songsterr tab detected" }
+    });
+    expect(deviceHoldingPlay(armedStoppedState([readyAdapter(), stuck]))?.id).toBe("pc");
+    expect(deviceHoldingPlay(armedStoppedState([readyAdapter()]))).toBeUndefined();
+    // Starting without it is allowed anyway: nothing to remove.
+    expect(deviceHoldingPlay(armedStoppedState([readyAdapter(), stuck]), { allowPartialStart: true })).toBeUndefined();
+    // Not before Play is wanted: while devices are still connecting, everyone is "not ready".
+    expect(deviceHoldingPlay({ ...armedStoppedState([stuck]), safety: { armed: false } })).toBeUndefined();
+    expect(deviceHoldingPlay({ ...armedStoppedState([stuck]), transport: { status: "running" } })).toBeUndefined();
+    expect(deviceHoldingPlay(undefined)).toBeUndefined();
+  });
+
+  it("names the device whose tempo is missing even when a partial start is allowed", () => {
+    const wrongTempo = readyAdapter({
+      id: "pc",
+      deviceName: "Old PC",
+      status: { ready: true, app: "songsterr", tempo: { requestedPercent: 80, state: "failed" } },
+      capabilities: [{ app: "songsterr", canPlay: true, canStop: true, canSetTempo: true }]
+    });
+    const state = {
+      ...armedStoppedState([wrongTempo]),
+      currentSong: { song: {
+        id: "s", title: "Slow", sourceType: "songsterr", source: "https://www.songsterr.com/a/wsa/x-s1", tempoPercent: 80
+      } }
+    };
+    expect(canHostPlay(state, { allowPartialStart: true })).toBe(false);
+    expect(deviceHoldingPlay(state, { allowPartialStart: true })?.id).toBe("pc");
   });
 
   it("ignores devices whose app the current song does not use", () => {

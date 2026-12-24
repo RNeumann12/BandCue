@@ -567,6 +567,21 @@ export interface RoomClientSummary {
   };
 }
 
+/**
+ * A device the host took out of the room. It stays out, also when it reconnects
+ * by itself, until the host lets it back in or the coordinator restarts.
+ */
+export interface RemovedDevice {
+  id: string;
+  deviceName: string;
+  role: ClientRole;
+  /** What it controls, for a desktop adapter. */
+  apps: AdapterCapability["app"][];
+  removedAt: number;
+  /** Whether it is connected right now, waiting to be let back in. */
+  connected: boolean;
+}
+
 export interface TransportState {
   status: TransportStatus;
   leaderId?: string;
@@ -599,9 +614,37 @@ export interface RoomState {
   scoreImportJobs?: ScoreImportJob[];
   setlist: SetlistState;
   safety: SafetyState;
+  /** Devices the host took out of the room, when there are any. */
+  removedDevices?: RemovedDevice[];
   companionUrl: string;
   /** The host page's address, without its token (which never leaves the host). */
   hostUrl: string;
+}
+
+/**
+ * Host only: takes a connected device out of the room, so that a computer that
+ * joined by itself and does not work cannot hold the band up.
+ */
+export interface RemoveDeviceRequest {
+  type: "removeDevice";
+  clientId: string;
+}
+
+/** Host only: lets a removed device back in. */
+export interface ReadmitDeviceRequest {
+  type: "readmitDevice";
+  /** The id from RoomState.removedDevices. */
+  removedId: string;
+}
+
+/**
+ * Tells a device that the host took it out of the room. Its connection stays
+ * open, but it gets no room state and no commands; the next roomState it
+ * receives means that it is back in.
+ */
+export interface DeviceRemoved {
+  type: "deviceRemoved";
+  message: string;
 }
 
 export interface ErrorMessage {
@@ -641,6 +684,8 @@ export type ClientMessage =
   | ScoreImportProgress
   | TransportRequest
   | ExternalCue
+  | RemoveDeviceRequest
+  | ReadmitDeviceRequest
   | ClientError;
 
 export type ServerMessage =
@@ -650,6 +695,7 @@ export type ServerMessage =
   | OpenSongCommand
   | ScoreImportCommand
   | RoomState
+  | DeviceRemoved
   | ErrorMessage
   | HelixScheduleUpdate
   | ExternalCue;

@@ -824,6 +824,40 @@ describe("catch-up waits for a measured clock", () => {
   });
 });
 
+describe("removed from the room by the host", () => {
+  it("says so in the popup and stays connected until it is let back in", async () => {
+    const { deliverServerMessage, emitOnCurrentSocket, evaluate } = loadBackground([
+      { id: 1, url: SONG_A, windowId: 1 }
+    ]);
+    const roomState = {
+      type: "roomState",
+      clients: [],
+      currentSong: { song: { id: "a", title: "Song A", sourceType: "songsterr", songsterrUrl: SONG_A } },
+      transport: { status: "stopped", sequenceId: 2 }
+    };
+    await deliverServerMessage(roomState);
+    evaluate("socket.readyState = 1");
+    expect(evaluate("getPopupState()")).toMatchObject({ connected: true, currentSongTitle: "Song A" });
+
+    await emitOnCurrentSocket({ type: "deviceRemoved", message: "The host removed this device from the room." });
+    expect(evaluate("getPopupState()")).toMatchObject({
+      connected: false,
+      connectionState: "removed-by-host",
+      connectionDetail: "The host removed this device from the room.",
+      currentSongTitle: "",
+      autoConnectEnabled: true
+    });
+    // Still on the same connection: nothing to retry.
+    expect(evaluate("socket.readyState")).toBe(1);
+
+    await emitOnCurrentSocket(roomState);
+    expect(evaluate("getPopupState()")).toMatchObject({
+      connected: true, connectionState: "connected", currentSongTitle: "Song A"
+    });
+    evaluate("disconnectByUser()");
+  });
+});
+
 describe("downbeat never navigates or reloads", () => {
   // The downbeat dispatcher (sendTransportToSongsterr) only locates an existing
   // tab. It must never navigate or create one -- the pre-open at count-in start

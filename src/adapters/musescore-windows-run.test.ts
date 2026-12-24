@@ -169,6 +169,8 @@ async function startRehearsal(songs: SetlistSong[], onFinished: OnFinished, coun
       const socket = new WebSocket(`ws://127.0.0.1:${bridgePort}`);
       await new Promise((resolve, reject) => socket.once("open", resolve).once("error", reject));
     },
+    remove: () => tell({ type: "removeDevice", clientId: device()!.id }),
+    letBackIn: () => tell({ type: "readmitDevice", removedId: state().removedDevices![0].id }),
     play: () => tell({ type: "transportRequest", action: "play", requestedAt: Date.now(), arm: true }),
     stop: () => tell({ type: "transportRequest", action: "stop", requestedAt: Date.now() }),
     running: () => until("the song to run", () => state().transport.status === "running")
@@ -225,6 +227,34 @@ describe.skipIf(process.platform !== "win32").concurrent("MuseScore helper while
 
     await until("the room to end the song", () => band.state().transport.status === "stopped", 6000);
     expect(band.state().transport.stopReason).toBe("auto-duration");
+  }, 40_000);
+
+  it("stops MuseScore when the host removes this computer, and is ready again once let back in", async ({ onTestFinished: onFinished }) => {
+    const [first, next] = [score("first"), score("next", { tempoPercent: 60 })];
+    const band = await startRehearsal([first, next], onFinished);
+    const plugin = await band.attachPlugin();
+    band.play();
+    await band.running();
+    await until("MuseScore to report playing", () => band.device()?.status?.playback === "playing");
+
+    band.remove();
+    await until("MuseScore to be stopped", () => plugin.of("command").some((command) => command.action === "stop"));
+    expect(band.device()).toBeUndefined();
+    expect(band.state().transport.status).toBe("running");
+
+    // The band goes on without it.
+    band.stop();
+    band.select(next);
+    band.play();
+    await band.running();
+    expect(plugin.of("command").map((command) => command.action)).toEqual(["play", "stop"]);
+    band.stop();
+
+    band.letBackIn();
+    await until("the current song's tempo", () => band.device()?.status?.tempo?.requestedPercent === 60);
+    expect(band.device()?.status).toMatchObject({ ready: true, playback: "stopped" });
+    band.play();
+    await until("MuseScore to play with the band again", () => band.device()?.status?.playback === "playing");
   }, 40_000);
 
   it("stays out of a song that only uses Songsterr, but still passes a Stop on", async ({ onTestFinished: onFinished }) => {

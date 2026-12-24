@@ -181,6 +181,13 @@ describe("server message guards", () => {
     })).toMatchObject({ lastCommand: { startMeasure: undefined } });
   });
 
+  it("accepts removing and readmitting a device only with an id", () => {
+    expect(sanitizeClientMessage({ type: "removeDevice", clientId: "abc", extra: 1 })).toEqual({ type: "removeDevice", clientId: "abc" });
+    expect(sanitizeClientMessage({ type: "removeDevice", clientId: "" })).toBeUndefined();
+    expect(sanitizeClientMessage({ type: "readmitDevice", removedId: "xyz" })).toEqual({ type: "readmitDevice", removedId: "xyz" });
+    expect(sanitizeClientMessage({ type: "readmitDevice", removedId: 7 })).toBeUndefined();
+  });
+
   it("parses only known JSON client messages", () => {
     expect(parseClientMessagePayload(JSON.stringify({
       type: "safetyUpdate",

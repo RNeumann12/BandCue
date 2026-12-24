@@ -27,6 +27,7 @@ import {
   getReadyAdapters,
   songAdapters,
   canHostPlay,
+  deviceHoldingPlay,
   CLOCK_MIN_SAMPLES,
   startBlockers,
   playBlockedReason,
@@ -129,6 +130,9 @@ const elements = {
   autoStartToggle: $input("#autoStartToggle"),
   autoRunStatus: $("#autoRunStatus"),
   partialStartToggle: $input("#partialStartToggle"),
+  removeBlockerButton: $button("#removeBlockerButton"),
+  removedDevices: $("#removedDevices"),
+  removedDeviceList: $("#removedDeviceList"),
   playButton: $button("#playButton"),
   stopButton: $button("#stopButton"),
   setlistPanel: $("#setlistPanel"),
@@ -233,6 +237,7 @@ let editingSongIndex = -1;
 let calibrations = loadCalibrations();
 let appliedCalibrationByClientId = {};
 let transportRequestPending = false;
+let removedByHost = false;
 let autoRun = loadAutoRunSettings();
 // Off by default: Play waits until every device that should play is ready and
 // clock-synced (see startBlockers). The host can opt into starting with
@@ -316,6 +321,21 @@ elements.autoStartToggle?.addEventListener("change", () => {
   setAutoRun({ start: elements.autoStartToggle.checked });
 });
 elements.armButton?.addEventListener("click", toggleArm);
+elements.removeBlockerButton?.addEventListener("click", () => {
+  removeDevice(elements.removeBlockerButton.dataset.clientId);
+});
+elements.devices?.addEventListener("click", (event) => {
+  const button = event.target instanceof Element ? event.target.closest("[data-device-remove]") : null;
+  if (button instanceof HTMLElement) {
+    removeDevice(button.dataset.clientId);
+  }
+});
+elements.removedDeviceList?.addEventListener("click", (event) => {
+  const button = event.target instanceof Element ? event.target.closest("[data-removed-id]") : null;
+  if (button instanceof HTMLElement) {
+    send({ type: "readmitDevice", removedId: button.dataset.removedId });
+  }
+});
 elements.partialStartToggle?.addEventListener("change", () => {
   allowPartialStart = elements.partialStartToggle.checked;
   writeStorage(PARTIAL_START_STORAGE_KEY, JSON.stringify(allowPartialStart));
@@ -787,9 +807,19 @@ function connect() {
       return;
     }
 
+    if (message.type === "deviceRemoved") {
+      leaveRoomView();
+      return;
+    }
+
     if (message.type === "roomState") {
       transportRequestPending = false;
       lastState = message;
+      if (removedByHost) {
+        // The room only talks to devices that are in it: the host let us back.
+        removedByHost = false;
+        renderConnectionState();
+      }
       // The notes on a music stand must keep following the room even if the
       // room panel trips over something in this state.
       try {
@@ -956,6 +986,19 @@ function reportPageProblem(problem) {
   }
 }
 
+// The host took this device out of the room. The connection stays, so it comes
+// back by itself; until then it shows a stopped room instead of following a
+// song it no longer hears about.
+function leaveRoomView() {
+  removedByHost = true;
+  renderConnectionState();
+  if (lastState) {
+    lastState = { ...lastState, transport: { ...lastState.transport, status: "stopped" } };
+    renderState(lastState);
+    scoreView.update(lastState);
+  }
+}
+
 function denyHostControls() {
   if (hostDenied) {
     return;
@@ -981,6 +1024,7 @@ function reconnectNow() {
 
 function setConnectionState(next) {
   connectionState = next;
+  removedByHost = false;
   scoreView.setConnection(next);
   if (next === "open") {
     connectionProblem = "";
@@ -992,6 +1036,12 @@ function renderConnectionState() {
   document.body.dataset.connection = connectionState;
   const banner = elements.connectionBanner;
   if (!banner) {
+    return;
+  }
+
+  if (removedByHost) {
+    setText(banner, "The host removed this device from the room. It comes back here by itself when the host lets it in again.");
+    banner.hidden = false;
     return;
   }
 
@@ -1074,6 +1124,7 @@ function renderState(state) {
   renderReadout(state);
   renderDocumentTitle(state);
   renderDevices(state.clients);
+  renderRemovedDevices(state.removedDevices ?? []);
   syncWithRoom(state);
   applySavedCalibrations(state);
   renderTimingRows(state);
@@ -1128,6 +1179,7 @@ function getStableRoomSignature(state) {
     setlist: state.setlist,
     setlistScores: isHost ? state.setlistScores : undefined,
     safety: state.safety,
+    removedDevices: state.removedDevices,
     clients: state.clients
       .map(getStableClientSignature)
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -1207,6 +1259,7 @@ function renderHostControls(state, readyAdapters) {
   elements.controlModeSelect.value = state.safety?.controlMode || "host-only";
   setText(elements.safetyState, state.safety?.armed ? "Armed" : "Not armed");
   elements.safetyState.classList.toggle("armed", Boolean(state.safety?.armed));
+  renderRemoveBlocker(online ? deviceHoldingPlay(state, { allowPartialStart }) : undefined);
 
   if (!state.safety?.armed && state.transport.status === "stopped") {
     setText(elements.hostWarning, "Arm playback before pressing Play.");
@@ -1220,6 +1273,24 @@ function renderHostControls(state, readyAdapters) {
       : "Ready: no desktop adapter for this song - Play runs the room clock for every connected device.");
   } else {
     setText(elements.hostWarning, "Ready to control: " + readyAdapters.map((device) => device.status.app).join(", "));
+  }
+}
+
+// Right under the reason Play is waiting: take the device it waits for out of
+// the room and carry on without it.
+function renderRemoveBlocker(device) {
+  const button = elements.removeBlockerButton;
+  if (!button) {
+    return;
+  }
+  button.hidden = !device;
+  button.dataset.clientId = device?.id ?? "";
+  setText(button, device ? `Remove ${device.deviceName} from the room` : "");
+}
+
+function removeDevice(targetId) {
+  if (targetId) {
+    send({ type: "removeDevice", clientId: targetId });
   }
 }
 
@@ -1275,6 +1346,33 @@ function renderDevices(clients) {
   }
 }
 
+function renderRemovedDevices(removed) {
+  if (!elements.removedDevices || !elements.removedDeviceList) {
+    return;
+  }
+
+  const visible = isHost && !hostDenied && removed.length > 0;
+  elements.removedDevices.hidden = !visible;
+  elements.removedDeviceList.replaceChildren(...(visible ? removed : []).map((device) => {
+    const item = document.createElement("li");
+    const label = document.createElement("div");
+    const name = document.createElement("strong");
+    name.textContent = device.deviceName;
+    const detail = document.createElement("span");
+    detail.className = "small";
+    detail.textContent = `${device.apps.join(", ") || device.role} · ${device.connected ? "connected, kept out" : "not connected"}`;
+    label.append(name, detail);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary compact";
+    button.dataset.removedId = device.id;
+    button.textContent = "Let back in";
+    button.setAttribute("aria-label", `Let ${device.deviceName} back in`);
+    item.append(label, button);
+    return item;
+  }));
+}
+
 function createDeviceCard(key) {
   const card = document.createElement("div");
   card.className = "device";
@@ -1295,6 +1393,7 @@ function createDeviceCard(key) {
     <span class="small" data-device-command></span>
     <span class="small" data-device-clock></span>
     <span class="small device-warning" data-device-outdated></span>
+    <button class="secondary compact device-remove" type="button" data-device-remove hidden>Remove</button>
   `;
   return card;
 }
@@ -1331,6 +1430,12 @@ function updateDeviceCard(card, device) {
     ? `Old BandCue: its notes use exporter v${device.outdatedExporter.version}, the room has seen v${device.outdatedExporter.newest}. ` +
       "Update BandCue on this computer, or its old-looking notes are served whenever no newer export is stored."
     : "");
+
+  const removeButton = card.querySelector("[data-device-remove]");
+  removeButton.hidden = !isHost || hostDenied || device.role === "host";
+  removeButton.dataset.clientId = device.id;
+  removeButton.title = "Take this device out of the room. It stays out until you let it back in.";
+  removeButton.setAttribute("aria-label", `Remove ${device.deviceName} from the room`);
 
   const badgeElement = card.querySelector("[data-device-badge]");
   setText(badgeElement, badge.label);

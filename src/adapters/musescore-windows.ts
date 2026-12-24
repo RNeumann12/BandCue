@@ -477,6 +477,8 @@ let triggerResolvedAt: number | undefined;
 // the next command the trigger handles itself.
 let warmPathDegraded = false;
 let lastArmed = false;
+/** The host took this computer out of the room; the next roomState means it is back. */
+let removedByHost = false;
 // The room's own view of the transport, so bridge preparation can tell "nothing
 // is playing" from "a song is running" -- see prepareBridgeStartMeasure. Unknown
 // until the first roomState: a helper restarted mid-song must not assume silence.
@@ -546,6 +548,7 @@ async function connect(): Promise<void> {
 
   socket.on("open", () => {
     console.log(`Connected to BandCue room at ${roomUrl}`);
+    removedByHost = false;
     // Start each connection from a clean clock estimate, like every other
     // client: pre-disconnect samples may predate a sleep/resume clock step or
     // belong to a coordinator that has since restarted with a new time anchor,
@@ -627,7 +630,19 @@ async function connect(): Promise<void> {
       console.warn(`Coordinator rejected request: ${message.message}`);
     }
 
+    if (message.type === "deviceRemoved") {
+      removedByHost = true;
+      // A disarmed room is the safe assumption while nothing is heard from it.
+      lastArmed = false;
+      console.warn(`${message.message} Until then MuseScore stays out of the band's playback.`);
+      return;
+    }
+
     if (message.type === "roomState") {
+      if (removedByHost) {
+        removedByHost = false;
+        console.log("The host let this computer back into the room.");
+      }
       if (!museScoreWarmUpStarted && (message.setlist?.songs ?? []).some((song) => appliesToMuseScore(song))) {
         void warmUpMuseScore().finally(() => {
           museScoreWarmUpSettled = true;

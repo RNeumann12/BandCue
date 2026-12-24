@@ -2433,6 +2433,163 @@ describe("RoomController Songsterr import requests", () => {
   });
 });
 
+describe("RoomController removing a device", () => {
+  const songsterrHello = (deviceName: string) => ({
+    type: "clientHello" as const,
+    deviceName,
+    role: "desktop-adapter" as const,
+    capabilities: [{ app: "songsterr" as const, canPlay: true, canStop: true, canSetTempo: true }]
+  });
+  const types = (messages: string[]) => messages.map((raw) => JSON.parse(raw).type);
+
+  function roomWithStuckPc() {
+    const room = new RoomController("ABC123", "http://room", "http://host", 1500);
+    const hostMessages: string[] = [];
+    const pcMessages: string[] = [];
+    const host = room.addClient(fakeSocket(hostMessages), {
+      type: "clientHello", deviceName: "Host", role: "host", capabilities: []
+    }, 1000, { canHost: true, address: "192.168.1.10" });
+    const pc = room.addClient(fakeSocket(pcMessages), songsterrHello("Songsterr (Windows)"), 1000, { address: "192.168.1.20" });
+    room.handleMessage(host.id, { type: "currentSongUpdate", updatedAt: 1010, song: {
+      id: "zombie", title: "Zombie", sourceType: "songsterr", source: "https://www.songsterr.com/a/wsa/x-s1", tempoPercent: 92
+    } }, 1010);
+    room.handleMessage(host.id, { type: "safetyUpdate", armed: true, updatedAt: 1020 }, 1020);
+    return { room, host, hostMessages, pc, pcMessages };
+  }
+
+  it("lets the band play again once the device that held it up is out", () => {
+    const { room, host, hostMessages, pc, pcMessages } = roomWithStuckPc();
+    room.handleMessage(host.id, { type: "transportRequest", action: "play", requestedAt: 1030 }, 1030);
+    expect(room.getState(1030).transport.status).toBe("stopped");
+    expect(lastError(hostMessages)).toContain("Songsterr (Windows) has not applied 92% tempo");
+
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    const state = room.getState(1040);
+    expect(state.clients.map((client) => client.deviceName)).toEqual(["Host"]);
+    expect(state.removedDevices).toEqual([expect.objectContaining({
+      deviceName: "Songsterr (Windows)", role: "desktop-adapter", apps: ["songsterr"], connected: true
+    })]);
+    // Nothing was playing, so there is nothing to stop on it.
+    expect(types(pcMessages)).not.toContain("transportCommand");
+    expect(types(pcMessages).at(-1)).toBe("deviceRemoved");
+
+    pcMessages.length = 0;
+    room.handleMessage(host.id, { type: "transportRequest", action: "play", requestedAt: 1050 }, 1050);
+    expect(room.getState(1050).transport.status).toBe("scheduled");
+    expect(pcMessages).toEqual([]);
+  });
+
+  it("keeps it out when it reconnects, but not another device with the same name", () => {
+    const { room, host, pc } = roomWithStuckPc();
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    room.removeClient(pc.id);
+    expect(room.getState(1050).removedDevices).toMatchObject([{ connected: false }]);
+
+    const messages: string[] = [];
+    // Node reports an IPv4 peer of a dual-stack socket this way.
+    room.addClient(fakeSocket(messages), songsterrHello("Songsterr (Windows)"), 1060, { address: "::ffff:192.168.1.20" });
+    expect(types(messages)).toEqual(["serverHello", "deviceRemoved"]);
+    expect(room.getState(1060).removedDevices).toMatchObject([{ connected: true }]);
+    expect(room.getState(1060).clients).toHaveLength(1);
+
+    const bandmate = room.addClient(undefined, songsterrHello("Songsterr (Windows)"), 1070, { address: "192.168.1.30" });
+    expect(room.getState(1070).clients.map((client) => client.id)).toEqual([host.id, bandmate.id]);
+  });
+
+  it("lets it back in with the status and clock it reported meanwhile", () => {
+    const { room, host, pc, pcMessages } = roomWithStuckPc();
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    pcMessages.length = 0;
+
+    // It stays connected: its clock is answered, its reports are kept.
+    room.handleMessage(pc.id, { type: "clockSync", clientSentAt: 5 }, 1050);
+    room.handleMessage(pc.id, { type: "clockStatus", rttMs: 8, offsetMs: 3, jitterMs: 1, sampleCount: 9 }, 1060);
+    room.handleMessage(pc.id, {
+      type: "adapterStatus", app: "songsterr", ready: true,
+      tempo: { requestedPercent: 92, appliedPercent: 92, state: "applied" }
+    }, 1070);
+    expect(types(pcMessages)).toEqual(["clockSyncResult"]);
+
+    const [removed] = room.getState(1080).removedDevices ?? [];
+    room.handleMessage(host.id, { type: "readmitDevice", removedId: removed!.id }, 1080);
+    expect(types(pcMessages).at(-1)).toBe("roomState");
+    const state = room.getState(1080);
+    expect(state.removedDevices).toBeUndefined();
+    expect(state.clients.find((client) => client.id === pc.id)).toMatchObject({
+      status: { ready: true, tempo: { appliedPercent: 92 } },
+      clock: { rttMs: 8, sampleCount: 9 }
+    });
+    room.handleMessage(host.id, { type: "transportRequest", action: "play", requestedAt: 1090 }, 1090);
+    expect(room.getState(1090).transport.status).toBe("scheduled");
+  });
+
+  it("stops a player it takes out in the middle of a song", () => {
+    const { room, host, pc, pcMessages } = roomWithStuckPc();
+    room.handleMessage(pc.id, {
+      type: "adapterStatus", app: "songsterr", ready: true,
+      tempo: { requestedPercent: 92, appliedPercent: 92, state: "applied" }
+    }, 1030);
+    room.handleMessage(host.id, { type: "transportRequest", action: "play", requestedAt: 1040 }, 1040);
+    const play = room.getState(1040).transport;
+    expect(play.status).toBe("scheduled");
+    pcMessages.length = 0;
+
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1050);
+    const sent = pcMessages.map((raw) => JSON.parse(raw));
+    expect(sent.map((message) => message.type)).toEqual(["transportCommand", "deviceRemoved"]);
+    expect(sent[0]).toMatchObject({ action: "stop", sequenceId: play.sequenceId + 1, scheduledServerTime: 1050 });
+    // The band plays on.
+    expect(room.getState(1060).transport).toMatchObject({ status: "scheduled", sequenceId: play.sequenceId });
+  });
+
+  it("ignores what a removed device asks for", () => {
+    const { room, host, hostMessages, pc, pcMessages } = roomWithStuckPc();
+    room.handleMessage(host.id, { type: "safetyUpdate", controlMode: "everyone-can-stop", updatedAt: 1030 }, 1030);
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    room.handleMessage(host.id, { type: "transportRequest", action: "play", requestedAt: 1050 }, 1050);
+    hostMessages.length = 0;
+
+    room.handleMessage(pc.id, { type: "transportRequest", action: "stop", requestedAt: 1060 }, 1060);
+    room.handleMessage(pc.id, { type: "externalCue", action: "stop", cueAtServerTime: 1060 }, 1060);
+    expect(room.getState(1060).transport.status).toBe("scheduled");
+    expect(lastError(pcMessages)).toContain("removed this device");
+    expect(hostMessages).toEqual([]);
+  });
+
+  it("is up to the host, and never removes a host page", () => {
+    const { room, host, hostMessages, pc } = roomWithStuckPc();
+    const phoneMessages: string[] = [];
+    const phone = room.addClient(fakeSocket(phoneMessages), {
+      type: "clientHello", deviceName: "Phone", role: "companion", capabilities: []
+    }, 1030, { address: "192.168.1.40" });
+    room.handleMessage(phone.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    expect(lastError(phoneMessages)).toContain("Only a host");
+    room.handleMessage(host.id, { type: "removeDevice", clientId: host.id }, 1050);
+    expect(lastError(hostMessages)).toContain("cannot be removed");
+    expect(room.getState(1050).clients).toHaveLength(3);
+
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1060);
+    const [removed] = room.getState(1060).removedDevices ?? [];
+    room.handleMessage(phone.id, { type: "readmitDevice", removedId: removed!.id }, 1070);
+    expect(room.getState(1070).removedDevices).toHaveLength(1);
+  });
+
+  it("forgets the connection of a removed device that went silent", () => {
+    const { room, host, pc } = roomWithStuckPc();
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    room.markAlive(host.id, 20_000);
+    room.sweepIdleClients(20_000);
+    expect(room.getState(20_000).removedDevices).toMatchObject([{ connected: false }]);
+    expect(room.getState(20_000).clients).toHaveLength(1);
+  });
+
+  it("keeps network addresses to itself", () => {
+    const { room, host, pc } = roomWithStuckPc();
+    room.handleMessage(host.id, { type: "removeDevice", clientId: pc.id }, 1040);
+    expect(JSON.stringify(room.getState(1040))).not.toContain("192.168.1.");
+  });
+});
+
 describe("RoomController external cue", () => {
   function roomWithHostAndAdapter() {
     const room = new RoomController("ABC123", "http://room", "http://host", 1500);

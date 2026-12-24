@@ -223,7 +223,13 @@ every transport request. Summary of the rules:
   it sends one play request flagged `arm`, so a refused auto-start leaves the room disarmed.
 
 Host-only mutations (`setlistUpdate`, `currentSongUpdate`, `safetyUpdate`, `calibrationUpdate`,
-`openSongRequest`) are rejected with an `error` message if they come from a non-host client.
+`openSongRequest`, `removeDevice`, `readmitDevice`) are rejected with an `error` message if they
+come from a non-host client.
+
+A device the host **removes** stays connected but is not a member of the room: `RoomController`
+moves it from `clients` to a separate list, so every rule that looks at the room's devices (Play
+readiness, tempo, count-in length, end of song, commands) leaves it out without a special case. See
+[`removeDevice`](Protocol.md#removedevice-host-only).
 
 ## Input Hardening
 

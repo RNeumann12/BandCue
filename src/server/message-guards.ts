@@ -148,6 +148,14 @@ export function sanitizeClientMessage(value: unknown): ClientMessage | undefined
             detail: typeof value.detail === "string" ? value.detail.slice(0, 500) : undefined
           }
         : undefined;
+    case "removeDevice":
+      return typeof value.clientId === "string" && value.clientId
+        ? { type: "removeDevice", clientId: value.clientId.slice(0, 120) }
+        : undefined;
+    case "readmitDevice":
+      return typeof value.removedId === "string" && value.removedId
+        ? { type: "readmitDevice", removedId: value.removedId.slice(0, 120) }
+        : undefined;
     case "openSongRequest":
       return {
         type: "openSongRequest",

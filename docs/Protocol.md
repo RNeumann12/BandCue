@@ -51,7 +51,7 @@ client                                   server
 
 A `ClientMessage` is one of: `clientHello`, `clockSync`, `clockStatus`, `calibrationUpdate`,
 `adapterStatus`, `currentSongUpdate`, `setlistUpdate`, `safetyUpdate`, `openSongRequest`,
-`transportRequest`, `externalCue`, `clientError`.
+`transportRequest`, `externalCue`, `removeDevice`, `readmitDevice`, `clientError`.
 
 ### `clientHello`
 First message after connecting. Declares who you are and what you can do.
@@ -186,6 +186,33 @@ Stop command under a new sequence: the room's "stopped" is what the room last de
 every device is doing (a coordinator restarted mid-song, a player started by hand). The room state
 keeps the time of the earlier stop. From anyone else, a stop of a stopped room is turned down.
 
+### `removeDevice` *(host only)*
+Takes a connected device out of the room, e.g. a computer that joined by itself and holds Play up.
+
+```jsonc
+{ "type": "removeDevice", "clientId": "…" }
+```
+
+Closing its connection would not help: the players reconnect within seconds. So the device stays
+connected **outside** the room. It leaves `roomState.clients`, is listed in
+`roomState.removedDevices`, and gets `deviceRemoved`; from then on it receives neither `roomState`
+nor commands, and nothing waits for it. Its clock is still answered, and its `clockStatus` and
+`adapterStatus` are kept, so that it is up to date when it returns. Everything else it sends is
+ignored (a `transportRequest` gets an `error`). A player that takes part in the current run gets a
+Stop first.
+
+The coordinator recognises the device when it reconnects by its name, role, apps and network
+address, and keeps it out until `readmitDevice` or a coordinator restart. This is for keeping order
+in a rehearsal, not a lock: a device that is renamed or gets another address is a new device to the
+room. Hosts cannot be removed.
+
+### `readmitDevice` *(host only)*
+Lets a removed device back in. If it is connected, it is in the room at once.
+
+```jsonc
+{ "type": "readmitDevice", "removedId": "…" } // an id from roomState.removedDevices
+```
+
 ### `clientError`
 A script error on a web page, for the coordinator's log (`[page] <device> (<role>): <message>`). It
 never changes room state. The message is cut to 300 characters and the coordinator logs at most
@@ -226,8 +253,8 @@ coordinator's current time before relay.
 ## Server → Client messages
 
 A `ServerMessage` is one of: `serverHello`, `clockSyncResult`, `transportCommand`,
-`openSongCommand`, `roomState`, `error`, `helixScheduleUpdate`, `externalCue` (relayed to hosts,
-same shape as above).
+`openSongCommand`, `roomState`, `deviceRemoved`, `error`, `helixScheduleUpdate`, `externalCue`
+(relayed to hosts, same shape as above).
 
 ### `serverHello`
 Sent once, right after `clientHello`. Gives the client its id, the room code, the server clock,
@@ -295,9 +322,20 @@ its length ends the run, and players keep its tempo until the transport is `stop
   "setlistScores": [ { "songId": "…", "status": "exporting" } ],
   "setlist": { "songs": [], "updatedAt": 1718900000000 },
   "safety": { "armed": false, "controlMode": "leader-stop", "updatedAt": 1718900000000 },
+  // only when the host removed a device; "connected": it is waiting outside
+  "removedDevices": [ { "id": "…", "deviceName": "…", "role": "desktop-adapter", "apps": ["songsterr"], "removedAt": 1718900000000, "connected": true } ],
   "companionUrl": "http://192.168.1.10:4173/?token=…",
   "hostUrl": "http://192.168.1.10:4173/host?token=…"
 }
+```
+
+### `deviceRemoved`
+Only to the device the host took out of the room (see `removeDevice`), also right after its
+`serverHello` when it reconnects. It should stay connected and wait: the next `roomState` means
+that it is back in.
+
+```jsonc
+{ "type": "deviceRemoved", "message": "The host removed this device from the room. …" }
 ```
 
 ### `error`

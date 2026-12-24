@@ -643,6 +643,10 @@ export function getReadyAdapters(state) {
  * @returns {string[]} one human-readable reason per blocking device
  */
 export function startBlockers(state) {
+  return startBlockingDevices(state).map((blocker) => blocker.reason);
+}
+
+function startBlockingDevices(state) {
   const song = state?.currentSong?.song;
   const blockers = [];
   for (const device of state?.clients ?? []) {
@@ -651,9 +655,12 @@ export function startBlockers(state) {
     const app = device.status?.app ?? transportCapability?.app;
     if (song && !helixAppAppliesToSong(app, song)) continue;
     if (!device.status?.ready) {
-      blockers.push(`${device.deviceName} is not ready${device.status?.detail ? ` (${device.status.detail})` : ""}`);
+      blockers.push({
+        device,
+        reason: `${device.deviceName} is not ready${device.status?.detail ? ` (${device.status.detail})` : ""}`
+      });
     } else if ((device.clock?.sampleCount ?? 0) < CLOCK_MIN_SAMPLES) {
-      blockers.push(`${device.deviceName} is still syncing its clock`);
+      blockers.push({ device, reason: `${device.deviceName} is still syncing its clock` });
     }
   }
   return blockers;
@@ -703,12 +710,28 @@ export function playBlockedReason(state, options = {}) {
   const blockers = allowPartialStart ? [] : startBlockers(state);
   if (blockers.length) {
     const more = blockers.length > 1 ? ` (+${blockers.length - 1} more)` : "";
-    return `Waiting for every device: ${blockers[0]}${more}. Disconnect it, or allow starting without it.`;
+    return `Waiting for every device: ${blockers[0]}${more}. Remove it from the room, or allow starting without it.`;
   }
   return "Play is not available yet.";
 }
 
+/**
+ * The one device Play is waiting for first, so the host can take it out of the
+ * room right there. A tempo that was not applied holds Play even when the host
+ * allows starting without devices that are not ready.
+ * @param {{ allowPartialStart?: boolean }} [options]
+ */
+export function deviceHoldingPlay(state, options = {}) {
+  if (!state || state.transport?.status !== "stopped" || !state.safety?.armed) return undefined;
+  return tempoBlocker(state)?.device
+    ?? (options.allowPartialStart ? undefined : startBlockingDevices(state)[0]?.device);
+}
+
 export function tempoBlockedReason(state) {
+  return tempoBlocker(state)?.reason;
+}
+
+function tempoBlocker(state) {
   const song = state?.currentSong?.song;
   const requested = sanitizeTempoPercent(song?.tempoPercent);
   if (!song || requested === 100) return undefined;
@@ -718,10 +741,15 @@ export function tempoBlockedReason(state) {
     const applies = app === "songsterr" ? appliesToSongsterr(song) : app === "musescore" ? appliesToMuseScore(song) : false;
     if (!applies) continue;
     const transportCapability = (device.capabilities ?? []).find((capability) => capability.canPlay && capability.canStop);
-    if (!transportCapability?.canSetTempo) return `${device.deviceName} needs an update to set ${requested}% tempo.`;
+    if (!transportCapability?.canSetTempo) {
+      return { device, reason: `${device.deviceName} needs an update to set ${requested}% tempo.` };
+    }
     const tempo = device.status?.tempo;
     if (tempo?.state !== "applied" || tempo.requestedPercent !== requested || tempo.appliedPercent !== requested) {
-      return `${device.deviceName} has not applied ${requested}% tempo${tempo?.detail ? `: ${tempo.detail}` : "."}`;
+      return {
+        device,
+        reason: `${device.deviceName} has not applied ${requested}% tempo${tempo?.detail ? `: ${tempo.detail}` : "."}`
+      };
     }
   }
   return undefined;
