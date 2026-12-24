@@ -9,6 +9,8 @@ import { buildDrumLegend, drumLegendStyle } from "./mscx-drum-legend.js";
 import { restoreDrumArticulations } from "./mscx-drum-articulations.js";
 import { mergeDrumVoices } from "./mscx-drum-merge.js";
 import { drumStemsDown } from "./mscx-drum-stems.js";
+import { hasLostDrums, isUnwrittenDrumPart, writeAsDrums } from "./mscx-drum-staves.js";
+import { hideStaff, mapPartStaves, partStaves, showStaff, withStaffType } from "./mscx-part-staves.js";
 import type {
   ScoreExportReport,
   ScoreManifest,
@@ -31,13 +33,18 @@ import type {
 /**
  * Bump when the export output changes shape, so cached exports are redone. The
  * helper reports it, and a room served by helpers of different versions keeps
- * the newest one's exports. (11 and 12 belong to changes made side by side with
- * 13; no two of them may share a number, or one would reuse the other's exports.)
+ * the newest one's exports. Never reuse a number: changes made side by side on
+ * branches need one each, and one more when they are merged.
  */
-export const SCORE_EXPORTER_VERSION = 13;
+export const SCORE_EXPORTER_VERSION = 14;
 /** `mpos`/`spos` coordinates are 12 times MuseScore's SVG units (verified on 4.7.5). */
 export const POSITION_UNITS_PER_SVG_UNIT = 12;
 const MUSESCORE_RUN_TIMEOUT_MS = 180_000;
+/**
+ * A conversion takes MuseScore ~5 s, but ~20 s for some scores (measured with
+ * 4.7.6), so a run may take longer the more instruments it has to do.
+ */
+const MUSESCORE_CONVERSION_TIMEOUT_MS = 30_000;
 
 export interface PositionElement {
   id: number;
@@ -307,8 +314,10 @@ export interface ScoreInstrument {
   strings: number;
   /** Hidden in the full score; its own voice shows it anyway. */
   hidden: boolean;
-  /** Named like a drum kit but not on a percussion staff (some Guitar Pro imports): left as it is. */
+  /** Named like drums, but on a normal or tab staff with notes that are no drums: left as it is. */
   drumsByName: boolean;
+  /** Drums the score does not write as such (see mscx-drum-staves.ts): its own voice does. */
+  unwrittenDrums: boolean;
 }
 
 /**
@@ -317,23 +326,23 @@ export interface ScoreInstrument {
  */
 export function readScoreInstruments(xml: string): ScoreInstrument[] {
   const music = xml.slice(xml.lastIndexOf("</Part>"));
-  const notesOnStaff = (number: number) => {
+  const musicOfStaff = (number: number) => {
     const start = music.indexOf(`<Staff id="${number}">`);
     if (start < 0) {
-      return 0;
+      return "";
     }
     const next = music.indexOf("<Staff id=", start + 10);
-    return (music.slice(start, next < 0 ? undefined : next).match(/<Note>/g) ?? []).length;
+    return music.slice(start, next < 0 ? undefined : next);
   };
 
   let staffNumber = 0;
   return [...xml.matchAll(/<Part id="([^"]+)">([\s\S]*?)<\/Part>/g)].map((match) => {
     const body = match[2] ?? "";
-    const staves = [...body.matchAll(/<Staff>([\s\S]*?)<\/Staff>/g)].map((staff) => {
+    const staves = partStaves(body).map((staff) => {
       staffNumber += 1;
-      const group = /<StaffType group="([a-z]+)"/.exec(staff[1] ?? "")?.[1];
+      const group = /<StaffType group="([a-z]+)"/.exec(staff)?.[1];
       const kind: StaffKind = group === "tablature" || group === "percussion" ? group : "pitched";
-      return { number: staffNumber, kind, notes: notesOnStaff(staffNumber) };
+      return { number: staffNumber, kind, notes: (musicOfStaff(staffNumber).match(/<Note>/g) ?? []).length };
     });
     const instrumentId = /<instrumentId>([^<]*)<\/instrumentId>/.exec(body)?.[1] ?? "";
     const instrumentTag = /<Instrument id="([^"]*)"/.exec(body)?.[1] ?? "";
@@ -341,7 +350,9 @@ export function readScoreInstruments(xml: string): ScoreInstrument[] {
     const name = decodeXml(/<trackName>([^<]+)<\/trackName>/.exec(body)?.[1] ??
       /<longName>([^<]+)<\/longName>/.exec(body)?.[1] ?? `Instrument ${match[1]}`).trim().slice(0, 80);
     const percussion = staves.some((staff) => staff.kind === "percussion");
-    const drumsByName = !percussion && /drum|schlag|percussion/i.test(name);
+    const ownMusic = staves.map((staff) => musicOfStaff(staff.number)).join("");
+    const unwrittenDrums = percussion ? hasLostDrums(ownMusic) : isUnwrittenDrumPart(body, name, ownMusic);
+    const drumsByName = !percussion && !unwrittenDrums && /drum|schlag|percussion/i.test(name);
     // Imports do not always say what an instrument is: a "Guitar" can arrive as
     // a piano on a tab staff. A fretted instrument is one that says so, or one
     // named like it that has strings or a tab staff.
@@ -351,11 +362,12 @@ export function readScoreInstruments(xml: string): ScoreInstrument[] {
       id: match[1]!,
       name,
       staves,
-      fretted: !percussion && !drumsByName && looksFretted &&
+      fretted: !percussion && !unwrittenDrums && !drumsByName && looksFretted &&
         (strings > 0 || staves.some((staff) => staff.kind === "tablature")),
       strings: strings || (/bass/i.test(`${instrumentId} ${name}`) ? 4 : 6),
       hidden: /^\s*<show>0<\/show>/m.test(body),
-      drumsByName
+      drumsByName,
+      unwrittenDrums
     };
   });
 }
@@ -387,14 +399,14 @@ export function planVoices(instruments: ScoreInstrument[]): VoicePlan[] {
   const plans: VoicePlan[] = [{ stem: "score", name: "Full score", instrument: "score", transform: (xml) => xml }];
   // An instrument without a single note (an empty drum staff, say) is no voice.
   const playing = instruments.filter((instrument) => instrument.staves.some((staff) => staff.notes > 0));
-  if (playing.length < 2 && !playing.some((instrument) => instrument.fretted)) {
+  if (playing.length < 2 && !playing.some((instrument) => instrument.fretted || instrument.unwrittenDrums)) {
     // A drums-only score (the drummer's own tab) is its full score: the key goes there.
     const drums = playing[0] && drumKitOf(playing[0]);
     return drums ? [{ ...plans[0]!, drums }] : plans;
   }
   for (const instrument of playing) {
     const stem = `part-${instrument.id}`;
-    const isDrums = instrument.drumsByName || instrument.staves.every((staff) => staff.kind === "percussion");
+    const isDrums = instrument.drumsByName || instrument.unwrittenDrums || instrument.staves.every((staff) => staff.kind === "percussion");
     const notations: ("notes" | "tab" | undefined)[] = instrument.fretted ? ["notes", "tab"] : [isDrums ? undefined : "notes"];
     const drums = drumKitOf(instrument);
     for (const notation of notations) {
@@ -403,7 +415,7 @@ export function planVoices(instruments: ScoreInstrument[]): VoicePlan[] {
         name: instrument.name,
         instrument: stem,
         notation: instrument.fretted ? notation : undefined,
-        transform: (xml) => soloInstrument(xml, instrument, notation),
+        transform: (xml) => soloInstrument(instrument.unwrittenDrums ? asDrums(xml, instrument) : xml, instrument, notation),
         drums
       });
     }
@@ -411,9 +423,16 @@ export function planVoices(instruments: ScoreInstrument[]): VoicePlan[] {
   return plans;
 }
 
+/** Written as drums first: only then are its staves drum staves, whose voices can be put into one. */
+function asDrums(xml: string, instrument: ScoreInstrument): string {
+  const staves = instrument.staves.filter((staff) => staff.notes > 0).map((staff) => staff.number);
+  return drumsInOneVoice(writeAsDrums(xml, instrument.id, staves), staves);
+}
+
 /** The staff a drum key is made from: the instrument's first percussion staff with notes. */
 function drumKitOf(instrument: ScoreInstrument): VoicePlan["drums"] {
-  const kit = instrument.staves.findIndex((staff) => staff.kind === "percussion" && staff.notes > 0);
+  const kit = instrument.staves.findIndex((staff) =>
+    (staff.kind === "percussion" || instrument.unwrittenDrums) && staff.notes > 0);
   return kit >= 0 && !instrument.fretted
     ? { partId: instrument.id, staffNumbers: [instrument.staves[kit]!.number], staffIndex: kit }
     : undefined;
@@ -430,20 +449,19 @@ export function soloInstrument(xml: string, instrument: ScoreInstrument, notatio
     }
     // Hidden in the full score, but this voice is the instrument itself.
     const shown = part.replace(/\n?[ \t]*<show>0<\/show>/, "");
-    if (!keep) {
-      return shown;
-    }
-    let index = 0;
-    return shown.replace(/<Staff>([\s\S]*?)<\/Staff>/g, (staff) => {
+    return mapPartStaves(shown, (staff, index) => {
+      if (!keep) {
+        // A second, empty drum staff the score hides is better left hidden.
+        return instrument.staves[index]?.notes ? showStaff(staff) : staff;
+      }
       const action = keep.get(index);
-      index += 1;
       if (action === "show") {
-        return staff;
+        return showStaff(staff);
       }
       if (action === "convert") {
-        return convertStaff(staff, notation === "tab" ? "tablature" : "pitched", instrument.strings);
+        return convertStaff(showStaff(staff), target, instrument.strings);
       }
-      return staff.replace("<Staff>", "<Staff>\n        <isStaffVisible>0</isStaffVisible>");
+      return hideStaff(staff);
     });
   });
   if (!converted.length) {
@@ -487,11 +505,7 @@ function convertStaff(staff: string, kind: StaffKind, strings: number): string {
   const staffType = kind === "tablature"
     ? `<StaffType group="tablature">\n          <name>tab${strings}StrCommon</name>\n          <lines>${strings}</lines>\n          </StaffType>`
     : "<StaffType group=\"pitched\">\n          <name>stdNormal</name>\n          </StaffType>";
-  const converted = /<StaffType\b[\s\S]*?<\/StaffType>/.test(staff)
-    ? staff.replace(/<StaffType\b[\s\S]*?<\/StaffType>/, staffType)
-    : staff.replace("<Staff>", `<Staff>\n        ${staffType}`);
-  // A tab clef has no place on a staff of notes, and the reverse.
-  return converted.replace(/\s*<defaultClef>[^<]*<\/defaultClef>/, "");
+  return withStaffType(staff, staffType);
 }
 
 /** Multimeasure rests would fold measures together that the cursor counts one by one. */
@@ -512,8 +526,60 @@ function decodeXml(value: string): string {
  * The `-j` conversion job: SVG pages, measure and segment positions for every
  * voice. MuseScore numbers the SVG pages itself (`score-1.svg`, `score-2.svg`, …).
  */
-export function buildExportJob(stems: string[]): { in: string; out: string[] }[] {
+export function buildExportJob(stems: string[]): ExportJobEntry[] {
   return stems.map((stem) => ({ in: `${stem}.mscz`, out: [`${stem}.svg`, `${stem}.mpos`, `${stem}.spos`] }));
+}
+
+/** One conversion of a MuseScore `-j` job. */
+export interface ExportJobEntry {
+  in: string;
+  out: string[];
+}
+
+/**
+ * The conversions whose files are not all there, and there to their last line:
+ * MuseScore writes the outputs one after the other, so a run that was killed
+ * can leave a file cut off. What there is of an unfinished conversion is
+ * removed, so that the next run starts it afresh.
+ */
+async function unfinishedConversions(work: string, entries: ExportJobEntry[]): Promise<ExportJobEntry[]> {
+  const files = await readdir(work);
+  const unfinished: ExportJobEntry[] = [];
+  for (const entry of entries) {
+    const written: string[] = [];
+    let finished = true;
+    for (const output of entry.out) {
+      const outputs = output.endsWith(".svg")
+        ? files.filter((file) => file === output || svgPageNumber(file, output.slice(0, -".svg".length)) !== undefined)
+        : files.filter((file) => file === output);
+      written.push(...outputs);
+      finished &&= outputs.length > 0;
+    }
+    for (const file of written) {
+      finished &&= /<\/(?:svg|score)>\s*$/.test(await readFile(join(work, file), "utf8"));
+    }
+    if (!finished) {
+      unfinished.push(entry);
+      await Promise.all(written.map((file) => rm(join(work, file), { force: true })));
+    }
+  }
+  return unfinished;
+}
+
+/** The page number in `<stem>-<n>.svg`; undefined for any other file. */
+function svgPageNumber(file: string, stem: string): number | undefined {
+  const page = file.startsWith(`${stem}-`) ? /^(\d+)\.svg$/.exec(file.slice(stem.length + 1))?.[1] : undefined;
+  return Number(page) > 0 ? Number(page) : undefined;
+}
+
+function incompleteExport(missing: VoicePlan[], run: MuseScoreRunResult): Error {
+  const names = missing.map((voice) => (voice.notation ? `${voice.name} (${voice.notation})` : voice.name));
+  return new Error(`MuseScore did not export every instrument (${describeRun(run)}). Missing: ${names.join(", ")}`);
+}
+
+function describeRun(run: MuseScoreRunResult): string {
+  const reason = lastLine(run.stderr);
+  return `${run.code === null ? "stopped before it was done" : `exit ${run.code}`}${reason ? `: ${reason}` : ""}`;
 }
 
 export interface MuseScoreRunResult {
@@ -664,7 +730,7 @@ export async function exportScore(source: ScoreExportSource, options: ScoreExpor
     const legends = new Map<string, string>();
     for (const voice of voices) {
       const legendXml = voice.drums &&
-        buildDrumLegend(scoreXml, voice.drums.partId, voice.drums.staffNumbers, voice.drums.staffIndex);
+        buildDrumLegend(voice.transform(scoreXml), voice.drums.partId, voice.drums.staffNumbers, voice.drums.staffIndex);
       const copy = legendXml && rewriteZipText(paged, (name) => isScoreFile(name) || name === "score_style.mss",
         (text) => (/<Score>/.test(text) ? legendXml : drumLegendStyle(text)));
       if (copy) {
@@ -673,25 +739,46 @@ export async function exportScore(source: ScoreExportSource, options: ScoreExpor
       }
     }
 
-    await writeFile(join(work, "job.json"), JSON.stringify([
+    const job = [
       ...buildExportJob(voices.map((voice) => voice.stem)),
       ...[...legends.values()].map((stem) => ({ in: `${stem}.mscz`, out: [`${stem}.svg`] }))
-    ]));
-    let jobRun = await run(options.executable, [...(source.force ? ["-f"] : []), "-j", "job.json"], {
-      cwd: work,
-      timeoutMs: MUSESCORE_RUN_TIMEOUT_MS
-    });
-    if (!existsSync(join(work, "score.mpos")) && !source.force) {
-      // MuseScore refuses a score it calls corrupted ("Incomplete measure",
-      // often left over from a Guitar Pro import), though its GUI opens the
-      // same file after a warning. -f exports it the way the GUI shows it.
-      jobRun = await run(options.executable, ["-f", "-j", "job.json"], {
+    ];
+    let jobRun: MuseScoreRunResult = { code: null, stdout: "", stderr: "" };
+    /** Runs the given conversions and returns those MuseScore left undone. */
+    const convert = async (entries: ExportJobEntry[], force: boolean): Promise<ExportJobEntry[]> => {
+      await writeFile(join(work, "job.json"), JSON.stringify(entries));
+      jobRun = await run(options.executable, [...(force ? ["-f"] : []), "-j", "job.json"], {
         cwd: work,
-        timeoutMs: MUSESCORE_RUN_TIMEOUT_MS
+        timeoutMs: Math.max(MUSESCORE_RUN_TIMEOUT_MS, entries.length * MUSESCORE_CONVERSION_TIMEOUT_MS)
       });
+      return unfinishedConversions(work, entries);
+    };
+    const missesScore = (entries: ExportJobEntry[]) => entries.some((entry) => entry.in === "score.mscz");
+
+    // A run that crashed or ran out of time leaves the rest of its job undone;
+    // one more run does only that rest, so a song with many instruments on a
+    // slow computer still gets there. It runs with -f: MuseScore refuses a
+    // score it calls corrupted ("Incomplete measure", often left over from a
+    // Guitar Pro import), though its GUI opens the same file after a warning.
+    // -f exports it the way the GUI shows it.
+    let missing = await convert(job, Boolean(source.force));
+    const refused = missesScore(missing);
+    if (missing.length) {
+      missing = await convert(missing, true);
     }
-    if (!existsSync(join(work, "score.mpos"))) {
-      throw new Error(`MuseScore did not export the score (exit ${jobRun.code}): ${lastLine(jobRun.stderr)}`);
+    if (refused && missing.length && !missesScore(missing)) {
+      // Refused at first, so that was the first run to get anything done.
+      missing = await convert(missing, true);
+    }
+    if (missesScore(missing)) {
+      throw new Error(`MuseScore did not export the score (${describeRun(jobRun)})`);
+    }
+    // Never publish or cache an export without one of its instruments: nobody
+    // would see that it is incomplete, and it would stay that way. A drum key
+    // is only an aid; without it the part is still worth reading.
+    const missingVoices = voices.filter((voice) => missing.some((entry) => entry.in === `${voice.stem}.mscz`));
+    if (missingVoices.length) {
+      throw incompleteExport(missingVoices, jobRun);
     }
 
     if (cachedMuseScoreVersion === undefined) {
@@ -706,14 +793,13 @@ export async function exportScore(source: ScoreExportSource, options: ScoreExpor
     const manifestParts: ScoreManifestPart[] = [];
     for (const voice of voices) {
       const part = await collectVoice(work, workFiles, staging, voice.stem, voice.name, marks);
-      if (part) {
-        const legendSource = legends.get(voice.stem);
-        const legend = legendSource ? await collectLegend(work, workFiles, staging, legendSource) : undefined;
-        manifestParts.push({ ...part, instrument: voice.instrument, notation: voice.notation, ...(legend ? { legend } : {}) });
+      if (!part) {
+        await rm(staging, { recursive: true, force: true });
+        throw incompleteExport([voice], jobRun);
       }
-    }
-    if (!manifestParts.length) {
-      throw new Error("MuseScore exported no readable pages.");
+      const legendSource = legends.get(voice.stem);
+      const legend = legendSource ? await collectLegend(work, workFiles, staging, legendSource) : undefined;
+      manifestParts.push({ ...part, instrument: voice.instrument, notation: voice.notation, ...(legend ? { legend } : {}) });
     }
 
     const manifest: ScoreManifest = {
@@ -753,13 +839,14 @@ function prepareImport(mscz: Buffer): Buffer {
  * they are read in one voice without the small rests a second voice (or a short
  * hit) brings along, see mergeDrumVoices. A part that had two voices gets every
  * stem down, like an import's: its stems would point up and down at random.
+ * Drums on a piano or tab staff follow in their own part's voice, see asDrums.
  */
 function prepareOwnScore(mscz: Buffer): Buffer {
-  return rewriteZipText(mscz, isScoreFile, drumsInOneVoice) ?? mscz;
+  return rewriteZipText(mscz, isScoreFile, (xml) => drumsInOneVoice(xml, drumStaves(xml))) ?? mscz;
 }
 
-export function drumsInOneVoice(xml: string): string {
-  const merged = mergeDrumVoices(xml, drumStaves(xml), { fillShortRests: true });
+export function drumsInOneVoice(xml: string, staffNumbers: number[]): string {
+  const merged = mergeDrumVoices(xml, staffNumbers, { fillShortRests: true });
   return drumStemsDown(merged.xml, merged.mergedStaves);
 }
 
@@ -778,10 +865,11 @@ async function collectVoice(
   name: string,
   marks: ScoreMarks
 ): Promise<ScoreManifestPart | undefined> {
-  const pagePattern = new RegExp(`^${stem}-(\\d+)\\.svg$`);
   const pageFiles = workFiles
-    .map((file) => ({ file, page: Number(pagePattern.exec(file)?.[1]) }))
-    .filter((entry) => Number.isInteger(entry.page) && entry.page > 0)
+    .flatMap((file) => {
+      const page = svgPageNumber(file, stem);
+      return page === undefined ? [] : [{ file, page }];
+    })
     .sort((left, right) => left.page - right.page);
   if (!pageFiles.length || !workFiles.includes(`${stem}.mpos`)) {
     return undefined;

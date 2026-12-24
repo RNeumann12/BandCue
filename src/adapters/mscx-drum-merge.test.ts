@@ -76,6 +76,10 @@ describe("mergeDrumVoices", () => {
     expect(xml).toContain("articAccentAbove");
   });
 
+  it("keeps two lost drums (pitch 0), which are not the same drum", () => {
+    expect(merged([bar(voice(chord("whole", 0)), voice(chord("whole", 0, 36)))])).toEqual(["[0+0+36]whole"]);
+  });
+
   it("points parentheses at the same drum after the merge", () => {
     const ghost = "<NoteParenGroup><Notes><NoteIdx>0</NoteIdx></Notes></NoteParenGroup>";
     const { xml } = mergeDrumVoices(score(bar(

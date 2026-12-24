@@ -34,6 +34,12 @@ function score(drums: string, guitar = chord("whole", 64)): string {
 const BEAT = `${chord("quarter", 36, 42)}${chord("quarter", 42)}<Rest><durationType>half</durationType></Rest>`;
 
 describe("drumStemsDown", () => {
+  it("leaves the stems of a bar in two voices", () => {
+    const two = score(`${chord("whole", 42)}</voice><voice>${chord("whole", 36)}`);
+    const xml = drumStemsDown(two, [1]);
+    expect(xml.slice(xml.lastIndexOf("</Part>"))).toBe(two.slice(two.lastIndexOf("</Part>")));
+  });
+
   it("turns every drum stem down and keeps the notes together in one voice", () => {
     const xml = drumStemsDown(score(BEAT), [1]);
     const drums = /<Staff id="1">[\s\S]*?(?=<Staff id="2")/.exec(xml)![0];

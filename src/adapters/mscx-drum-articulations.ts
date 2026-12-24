@@ -62,7 +62,7 @@ export const GUITAR_PRO_DRUMS: ReadonlyMap<number, GuitarProDrum> = new Map<numb
 ]);
 
 /** Tonal pitch class MuseScore writes for each pitch class (C, C#, D, ... B). */
-const TPC = [14, 21, 16, 23, 18, 13, 20, 15, 22, 17, 24, 19];
+export const TPC = [14, 21, 16, 23, 18, 13, 20, 15, 22, 17, 24, 19];
 
 /**
  * Gives every drum note on the given staves (global staff numbers) whose

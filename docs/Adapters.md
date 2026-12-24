@@ -448,8 +448,10 @@ match Open Song uses), the current song first:
    otherwise the staff with the notes is switched to the other kind (and its clefs to TAB or the
    octave clef), and MuseScore works out frets from pitches or pitches from frets. Every other
    instrument reads from notes, even when an import stored it as tab (Guitar Pro imports often
-   put vocals on a tab staff). An instrument the score hides still gets its copy; one without a
-   single note does not. Multimeasure rests are turned off.
+   put vocals on a tab staff). An instrument the score hides still gets its copy, in which its
+   staves are shown again (MuseScore hides them along with the instrument); one without a single
+   note does not. Multimeasure rests are turned off. A drum part the score keeps on a normal or
+   tab staff is written as drums in its own copy, see *Drums kept as notes* below.
 3. One `MuseScore4.exe -j job.json` run exports SVG pages plus `mpos` (measure positions) and
    `spos` (note/rest segment positions) for the full score and every copy.
 
@@ -463,12 +465,17 @@ score's measures and timing by construction.
 5. Uploads the files gzipped to `/api/scores/<scoreId>/…`, manifest last, and reports the song as
    `ready` in `adapterStatus.scores`.
 
-A score whose file changes is exported again under a new id; a cached export is only uploaded
-(after a `HEAD` shows the coordinator lacks it), and every export is confirmed again after the
-helper reconnects. A real 4-instrument song takes ~8–15 s, a small one ~2 s. The CLI export works
-while the MuseScore GUI is open (verified on 4.7.5). To keep the CPU free for playback, exports run
-only while the room is stopped and not armed, never during a song change, and not while the
-helper's MuseScore warm-up is still looking for a running MuseScore.
+**All or nothing.** An export is cached and uploaded only when every planned voice has all its
+files. If MuseScore crashes or runs out of time (30 s per conversion, at least 3 minutes), one more
+run does what is missing; if a voice is still missing after that, the export fails, the helper's
+report names the missing instruments, and it is tried again later. Only a drum key may be missing.
+
+A score whose file changes is exported again under a new id; a cached export is only uploaded (after
+a `HEAD` shows the coordinator lacks it), and every export is confirmed again after the helper
+reconnects. A real 4-instrument song takes ~8–15 s, a small one ~2 s, one with 9 instruments 1–5
+minutes. The CLI export works while the MuseScore GUI is open (verified on 4.7.5). To keep the CPU
+free for playback, exports run only while the room is stopped and not armed, never during a song
+change, and not while the helper's MuseScore warm-up is still looking for a running MuseScore.
 
 **Why the timing is trustworthy.** MuseScore's `mpos` export lists the measures *in playback
 order*: repeats, voltas, D.S./D.C. and Coda jumps are already unrolled, and every pass carries its
@@ -511,8 +518,26 @@ hit followed by a short rest is also written up to the next hit or the end of th
 16th rest = eighth note); imports keep their one-voice bars as Songsterr shows them. A part that had
 two voices gets its stems down. No hit moves, and the band's file is never changed. A bar the merge
 does not understand (a repeated-bar sign, a tremolo between two notes, a tuplet against notes that do
-not fall on it, notes that overlap in one voice) is exported as written. Only staves MuseScore itself
-treats as drums are merged, so anything that turns another staff into a drum staff has to run first.
+not fall on it, notes that overlap in one voice) is exported as written.
+
+**Drums kept as notes.** Scores that came from older Guitar Pro or Songsterr files often have the
+drums on a piano or tab staff, with the General MIDI drum number as the pitch (36 kick, 38 snare).
+For that part's own voice, `src/adapters/mscx-drum-staves.ts` makes it a percussion staff with a
+drumset, drops frets, strings, clefs and accidentals, and points the stems down (in a bar with two
+voices the higher one goes up). Its voices are put into one after that, as above. In the full score the
+part stays on the staff the band wrote it on.
+
+- *Which parts:* pitches alone never decide, because a bass line uses the same numbers. A part is
+  drums when its instrument id starts with `drum` (not timpani and the like), when its strings are all tuned
+  to the same pitch (only Guitar Pro's drum tracks are), or when its frets hold drum numbers (fret 38). A
+  name like *Drums* counts only together with a kick, a snare and cymbals. Such a part without any
+  of these traces is left alone.
+- *Wrong pitches:* some imports added the string's own pitch to the notes on the lowest string (a snare
+  at 78 or 102); that is taken off again. Pitch 0, or any other number below 27, is a cymbal whose number
+  was lost: its fret says which one, or else it is read as a crash (a second one in the same chord as
+  a splash). This is also repaired on a percussion staff.
+- *Looks:* the kit is drawn as MuseScore's own Guitar Pro import draws it. Claps, shakers and other
+  hand percussion get noteheads of their own, because here they can share a staff with the snare.
 
 **Drum key.** Every drum part (imports and the band's own scores, and the full score of a
 drums-only score such as the drummer's own tab) gets a key: a one-measure score

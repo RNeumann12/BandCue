@@ -1,7 +1,7 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   POSITION_UNITS_PER_SVG_UNIT,
   ScoreExportQueue,
@@ -11,6 +11,7 @@ import {
   svgContentBounds,
   drumsInOneVoice,
   exportFiles,
+  exportScore,
   parsePositionsXml,
   planVoices,
   readScoreInstruments,
@@ -19,9 +20,13 @@ import {
   parseSvgPageSize,
   readCachedExport,
   scoreIdFor,
+  type ExportJobEntry,
   type ExportedScore,
+  type MuseScoreRunner,
   type ScoreExportSource
 } from "./musescore-score-export.js";
+import { buildDrumLegend } from "./mscx-drum-legend.js";
+import { rewriteZipText } from "./mscz-page-layout.js";
 import type { ScoreManifest, ScoreTiming } from "../shared/protocol.js";
 
 // examples/score-view/timing-example.mscz: a pickup, a repeat of measures 2-3
@@ -158,7 +163,53 @@ const IMPORTED = `<museScore><Score>
 
 const partOf = (xml: string, id: string) => new RegExp(`<Part id="${id}">[\\s\\S]*?</Part>`).exec(xml)![0];
 const musicOf = (xml: string, number: number) => new RegExp(`<Staff id="${number}">[\\s\\S]*?</Staff>`).exec(xml)![0];
-const stavesOf = (part: string) => [...part.matchAll(/<Staff>[\s\S]*?<\/Staff>/g)].map((match) => match[0]);
+const stavesOf = (part: string) => [...part.matchAll(/<Staff\b[^>]*>[\s\S]*?<\/Staff>/g)].map((match) => match[0]);
+
+// A score as MuseScore 4.4 and 4.5 save it, which number the staves inside the
+// parts too. The guitar has notes and a tab the score hides, the drums and the
+// bass are hidden with all their staves, and the kit has a spare, empty staff.
+const SAVED_BY_4_50 = `<museScore version="4.50"><programVersion>4.5.1</programVersion><Score>
+    <Part id="1">
+      <Staff id="1">
+        <StaffType group="pitched"><name>stdNormal</name></StaffType>
+        </Staff>
+      <Staff id="2">
+        <StaffType group="tablature"><name>tab6StrFull</name></StaffType>
+        <isStaffVisible>0</isStaffVisible>
+        </Staff>
+      <trackName>Guitar</trackName>
+      <Instrument id="electric-guitar"><instrumentId>pluck.guitar.electric</instrumentId>
+        <StringData><string>40</string><string>45</string><string>50</string><string>55</string><string>59</string><string>64</string></StringData></Instrument>
+      </Part>
+    <Part id="2">
+      <Staff id="3">
+        <StaffType group="percussion"><name>perc5Line</name></StaffType>
+        <isStaffVisible>0</isStaffVisible>
+        </Staff>
+      <Staff id="4">
+        <StaffType group="percussion"><name>perc5Line</name></StaffType>
+        <isStaffVisible>0</isStaffVisible>
+        </Staff>
+      <show>0</show>
+      <trackName>Drums</trackName>
+      <Instrument id="drumset"><instrumentId>drum.group.set</instrumentId>
+        <Drum pitch="36"><line>7</line><name>Bass Drum 1</name></Drum></Instrument>
+      </Part>
+    <Part id="3">
+      <Staff id="5">
+        <isStaffVisible>0</isStaffVisible>
+        </Staff>
+      <show>0</show>
+      <trackName>Bass</trackName>
+      <Instrument id="bass"><instrumentId>pluck.bass</instrumentId>
+        <StringData><string>28</string><string>33</string><string>38</string><string>43</string></StringData></Instrument>
+      </Part>
+    <Staff id="1"><Measure><Note><pitch>52</pitch></Note></Measure></Staff>
+    <Staff id="2"><Measure><Note><pitch>52</pitch></Note></Measure></Staff>
+    <Staff id="3"><Measure><Note><pitch>36</pitch></Note></Measure></Staff>
+    <Staff id="4"><Measure><Rest/></Measure></Staff>
+    <Staff id="5"><Measure><Clef><concertClefType>F8_vb</concertClefType></Clef><Note><pitch>40</pitch></Note></Measure></Staff>
+    </Score></museScore>`;
 
 describe("voices", () => {
   const instruments = readScoreInstruments(IMPORTED);
@@ -239,6 +290,19 @@ describe("voices", () => {
     expect(partOf(voice("part-1").transform(IMPORTED), "1")).toContain('<StaffType group="pitched">');
   });
 
+  it("shows the staves the score hides along with their instrument", () => {
+    const hidden = IMPORTED.replace(/(<show>0<\/show>\s*<Staff>)/, "$1\n        <isStaffVisible>0</isStaffVisible>")
+      .replace("<defaultClef>TAB</defaultClef>", "<defaultClef>TAB</defaultClef>\n        <isStaffVisible>0</isStaffVisible>");
+    expect(hidden.match(/<isStaffVisible>0/g)).toHaveLength(2);
+    // Drums as they are, the guitar's tab as it is and converted to notes.
+    for (const [stem, part] of [["part-4", "4"], ["part-2-tab", "2"], ["part-2-notes", "2"]] as const) {
+      expect(partOf(voice(stem).transform(hidden), part)).not.toContain("isStaffVisible");
+    }
+    // Nothing changes in the full score, nor in the instruments that stay hidden.
+    expect(voice("score").transform(hidden)).toBe(hidden);
+    expect(partOf(voice("part-4").transform(hidden), "2")).toContain("<isStaffVisible>0</isStaffVisible>");
+  });
+
   it("turns multimeasure rests off", () => {
     expect(withoutMultimeasureRests("<createMultiMeasureRests>1</createMultiMeasureRests>"))
       .toBe("<createMultiMeasureRests>0</createMultiMeasureRests>");
@@ -259,7 +323,7 @@ describe("voices", () => {
       <Staff id="1"><Measure><voice>${hit(42)}${hit(42)}</voice><voice>${pause}${hit(36)}</voice></Measure></Staff>
       <Staff id="2"><Measure><voice>${hit(64)}${pause}</voice><voice>${pause}${hit(60)}</voice></Measure></Staff>
       </Score></museScore>`;
-    const exported = drumsInOneVoice(written);
+    const exported = drumsInOneVoice(written, [1]);
     const drums = exported.slice(exported.indexOf('<Staff id="1">'), exported.indexOf('<Staff id="2">'));
     expect(drums.match(/<voice>/g)).toHaveLength(1);
     expect(drums).not.toContain("<Rest>");
@@ -273,6 +337,215 @@ describe("voices", () => {
       { in: "score.mscz", out: ["score.svg", "score.mpos", "score.spos"] },
       { in: "part-2-tab.mscz", out: ["part-2-tab.svg", "part-2-tab.mpos", "part-2-tab.spos"] }
     ]);
+  });
+});
+
+describe("drums a score keeps as tab", () => {
+  // The drummer's part of IMPORTED as older imports leave it: named after the
+  // player, a piano on a tab staff, its strings all tuned alike.
+  const xml = IMPORTED.replace(partOf(IMPORTED, "4"), `<Part id="4">
+      <show>0</show>
+      <Staff>
+        <StaffType group="tablature"><name>tab6StrFull</name></StaffType>
+        <isStaffVisible>0</isStaffVisible>
+        </Staff>
+      <trackName>Bass Player's Brother</trackName>
+      <Instrument id="piano"><instrumentId>keyboard.piano</instrumentId>
+        <StringData>${"<string>12</string>".repeat(6)}</StringData></Instrument>
+      </Part>`);
+  const instruments = readScoreInstruments(xml);
+  const voices = planVoices(instruments);
+
+  it("offers them once, as drums with a key", () => {
+    expect(instruments.map((instrument) => instrument.unwrittenDrums)).toEqual([false, false, false, true, false]);
+    expect(voices.filter((plan) => plan.instrument === "part-4")).toEqual([
+      expect.objectContaining({ stem: "part-4", notation: undefined, drums: { partId: "4", staffNumbers: [5], staffIndex: 0 } })
+    ]);
+  });
+
+  it("writes them on a percussion staff in their own voice only", () => {
+    const own = voices.find((plan) => plan.stem === "part-4")!.transform(xml);
+    expect(partOf(own, "4")).toContain('<StaffType group="percussion">');
+    expect(partOf(own, "4")).not.toMatch(/<show>0|isStaffVisible/);
+    expect(partOf(own, "1")).toContain("<show>0</show>");
+    expect(buildDrumLegend(own, "4", [5])).toContain("<Lyrics><text>Kick</text></Lyrics>");
+    expect(voices[0]!.transform(xml)).toBe(xml);
+    expect(voices.find((plan) => plan.stem === "part-2-tab")!.transform(xml)).toContain("<name>tab6StrFull</name>");
+  });
+
+  it("puts their two voices into one once they are drums, stems down, and leaves the full score's", () => {
+    const chord = (type: string, pitch: number) => `<Chord><durationType>${type}</durationType><Note><pitch>${pitch}</pitch></Note></Chord>`;
+    const eighthRest = "<Rest><durationType>eighth</durationType></Rest>";
+    const hands = `<voice>${chord("quarter", 42).repeat(4)}</voice>`;
+    const feet = `<voice>${`${chord("eighth", 36)}${eighthRest}`.repeat(4)}</voice>`;
+    const twoVoices = xml.replace(/<Staff id="5">[\s\S]*?<\/Staff>/, `<Staff id="5"><Measure>${hands}${feet}</Measure></Staff>`);
+    const plans = planVoices(readScoreInstruments(twoVoices));
+    const own = plans.find((plan) => plan.stem === "part-4")!.transform(twoVoices);
+    const drums = /<Staff id="5"><Measure>[\s\S]*?<\/Measure>/.exec(own)![0];
+    expect(drums.match(/<voice>/g)).toHaveLength(1);
+    expect(drums).not.toContain("<Rest>");
+    expect(drums.match(/<StemDirection>[a-z]+/g)).toEqual(Array(4).fill("<StemDirection>down"));
+    expect(plans[0]!.transform(twoVoices)).toBe(twoVoices);
+  });
+
+  it("gives a score of nothing but such drums a voice beside the full score", () => {
+    const drumsOnly = planVoices(instruments.filter((instrument) => instrument.id === "4"));
+    expect(drumsOnly.map((plan) => [plan.stem, plan.drums?.partId])).toEqual([["score", undefined], ["part-4", "4"]]);
+  });
+});
+
+describe("a score saved by MuseScore 4.4 or 4.5", () => {
+  const instruments = readScoreInstruments(SAVED_BY_4_50);
+  const voices = planVoices(instruments);
+  const stavesIn = (stem: string, part: string) =>
+    stavesOf(partOf(voices.find((candidate) => candidate.stem === stem)!.transform(SAVED_BY_4_50), part));
+  const HIDDEN = "<isStaffVisible>0</isStaffVisible>";
+
+  it("has all its instruments and staves", () => {
+    expect(instruments.map((instrument) => instrument.staves)).toEqual([
+      [{ number: 1, kind: "pitched", notes: 1 }, { number: 2, kind: "tablature", notes: 1 }],
+      [{ number: 3, kind: "percussion", notes: 1 }, { number: 4, kind: "percussion", notes: 0 }],
+      [{ number: 5, kind: "pitched", notes: 1 }]
+    ]);
+    expect(voices.map((plan) => plan.stem)).toEqual(["score", "part-1-notes", "part-1-tab", "part-2", "part-3-notes", "part-3-tab"]);
+    expect(voices.find((plan) => plan.drums)!.drums).toEqual({ partId: "2", staffNumbers: [3], staffIndex: 0 });
+  });
+
+  it("shows the guitar's staff of the wanted kind and hides the other", () => {
+    const [notes, tabAway] = stavesIn("part-1-notes", "1");
+    expect(notes).not.toContain("isStaffVisible");
+    expect(tabAway!.split(HIDDEN)).toHaveLength(2);
+    const [notesAway, tab] = stavesIn("part-1-tab", "1");
+    expect(notesAway).toMatch(/^<Staff id="1">\s*<isStaffVisible>0<\/isStaffVisible>/);
+    expect(tab).not.toContain("isStaffVisible");
+  });
+
+  it("shows the hidden drums, but not the kit's empty staff", () => {
+    const [kit, spare] = stavesIn("part-2", "2");
+    expect(kit).not.toContain("isStaffVisible");
+    expect(spare).toContain(HIDDEN);
+  });
+
+  it("turns a staff that does not say what it is into tab", () => {
+    const [bass] = stavesIn("part-3-tab", "3");
+    expect(bass).toMatch(/^<Staff id="5">\s*<StaffType group="tablature">\s*<name>tab4StrCommon<\/name>/);
+    expect(bass).not.toContain("isStaffVisible");
+  });
+});
+
+// Every export here writes some fifty files, which a busy disk makes slow.
+describe("exportScore", { timeout: 30_000 }, () => {
+  const PAGE = `<svg width="210mm" height="297mm" viewBox="0 0 9924 14028">
+<polyline class="StaffLines" points="1315,2114 9215,2114" />
+</svg>
+`;
+  // The same song as MuseScore 4.6 and later save it.
+  const SONG = SAVED_BY_4_50.replace(/<Part [\s\S]*<\/Part>/, (parts) => parts.replace(/<Staff id="\d">/g, "<Staff>"));
+  const VOICES = ["score", "part-1-notes", "part-1-tab", "part-2", "part-3-notes", "part-3-tab"];
+  const JOB = [...VOICES, "key-part-2"];
+  const folders: string[] = [];
+  afterAll(() => folders.forEach((folder) => rmSync(folder, { recursive: true, force: true })));
+  const outputs: Record<string, string> = {
+    svg: PAGE,
+    mpos: readFileSync(join(EXAMPLES, "score.mpos"), "utf8"),
+    spos: readFileSync(join(EXAMPLES, "score.spos"), "utf8")
+  };
+
+  /**
+   * A MuseScore that dies in its n-th run after `finishes[n]` conversions, in
+   * the middle of the last file of the next one; 0 is a score it refuses to
+   * open at all. Runs that are not listed finish their job.
+   */
+  function setup(...finishes: number[]) {
+    const dir = mkdtempSync(join(tmpdir(), "bandcue-export-test-"));
+    folders.push(dir);
+    const absolutePath = join(dir, "Song.mscz");
+    const write = (song: string) => writeFileSync(absolutePath, rewriteZipText(readFileSync(join(EXAMPLES, "timing-example.mscz")),
+      (name) => name.endsWith(".mscx"), () => song)!);
+    write(SONG);
+    const cacheDir = join(dir, "cache");
+    const runs: { forced: boolean; stems: string[] }[] = [];
+    const timeouts: number[] = [];
+    const run: MuseScoreRunner = async (_executable, args, { cwd, timeoutMs }) => {
+      if (args.includes("--version")) {
+        return { code: 0, stdout: "MuseScore4 4.7.5", stderr: "" };
+      }
+      const job = JSON.parse(readFileSync(join(cwd, "job.json"), "utf8")) as ExportJobEntry[];
+      const limit = finishes[runs.length] ?? job.length;
+      timeouts.push(timeoutMs);
+      runs.push({ forced: args.includes("-f"), stems: job.map((entry) => entry.in.replace(".mscz", "")) });
+      job.slice(0, limit && limit + 1).forEach((entry, index) => entry.out.forEach((file, position) => {
+        const [, stem, kind] = /^(.*)\.(\w+)$/.exec(file)!;
+        const content = outputs[kind!]!;
+        const cutOff = index === limit && position === entry.out.length - 1;
+        writeFileSync(join(cwd, kind === "svg" ? `${stem}-1.svg` : file), cutOff ? content.slice(0, content.length / 2) : content);
+      }));
+      return { code: limit < job.length ? null : 0, stdout: "", stderr: "" };
+    };
+    const source = { absolutePath, relativePath: "Song.mscz", title: "Song" };
+    return { cacheDir, runs, timeouts, write, exportIt: () => exportScore(source, { cacheDir, executable: "MuseScore4.exe", run }) };
+  }
+
+  it("exports every instrument in one run and caches the result", async () => {
+    const { runs, exportIt } = setup();
+    const exported = await exportIt();
+    expect(exported.manifest.parts.map((part) => part.id)).toEqual(VOICES);
+    expect(exported.manifest.parts.find((part) => part.id === "part-2")!.legend?.file).toBe("part-2-key.svg");
+    expect(exported.files.every((file) => existsSync(join(exported.dir, file)))).toBe(true);
+    expect(await exportIt()).toEqual(exported);
+    expect(runs).toEqual([{ forced: false, stems: JOB }]);
+  });
+
+  it("makes the key of drums on a tab staff from the drums it writes for them", async () => {
+    const { runs, write, exportIt } = setup();
+    write(SONG.replaceAll('<StaffType group="percussion"><name>perc5Line</name>', '<StaffType group="tablature"><name>tab6StrFull</name>')
+      .replace(/<Drum pitch[\s\S]*?<\/Drum>/, ""));
+    const { manifest } = await exportIt();
+    expect(manifest.parts.map((part) => part.id)).toEqual(VOICES);
+    expect(manifest.parts.find((part) => part.id === "part-2")!.legend?.file).toBe("part-2-key.svg");
+    expect(runs[0]!.stems).toContain("key-part-2");
+  });
+
+  it("does the rest in a second run when MuseScore dies half-way", async () => {
+    const { runs, timeouts, exportIt } = setup(2);
+    const { manifest } = await exportIt();
+    expect(manifest.parts.map((part) => part.id)).toEqual(VOICES);
+    // The third conversion had all its files, but the last one was cut off.
+    expect(runs.map((entry) => entry.stems)).toEqual([JOB, JOB.slice(2)]);
+    // More conversions get more time, but never less than three minutes.
+    expect(timeouts).toEqual([JOB.length * 30_000, 180_000]);
+  });
+
+  it("fails without caching anything when an instrument is still missing", async () => {
+    const { cacheDir, runs, exportIt } = setup(2, 2);
+    await expect(exportIt()).rejects.toThrow(/every instrument.*Missing: Bass \(notes\), Bass \(tab\)$/);
+    expect(runs).toHaveLength(2);
+    expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+    // The next try starts over, and this time MuseScore holds out.
+    expect((await exportIt()).manifest.parts.map((part) => part.id)).toEqual(VOICES);
+    expect(runs[2]!.stems).toEqual(JOB);
+  });
+
+  it("forces a score MuseScore calls corrupted, and still retries what is missing after that", async () => {
+    const forced = setup(0);
+    expect((await forced.exportIt()).manifest.parts).toHaveLength(VOICES.length);
+    expect(forced.runs.map((entry) => entry.forced)).toEqual([false, true]);
+    const retried = setup(0, 3);
+    expect((await retried.exportIt()).manifest.parts).toHaveLength(VOICES.length);
+    expect(retried.runs.map((entry) => entry.stems)).toEqual([JOB, JOB, JOB.slice(3)]);
+  });
+
+  it("gives up after two runs when MuseScore exports nothing", async () => {
+    const { runs, exportIt } = setup(0, 0, 0);
+    await expect(exportIt()).rejects.toThrow("MuseScore did not export the score (stopped before it was done)");
+    expect(runs).toHaveLength(2);
+  });
+
+  it("does without a drum key that MuseScore cannot make", async () => {
+    const { exportIt } = setup(VOICES.length, 0);
+    const { manifest } = await exportIt();
+    expect(manifest.parts.map((part) => part.id)).toEqual(VOICES);
+    expect(manifest.parts.some((part) => part.legend)).toBe(false);
   });
 });
 

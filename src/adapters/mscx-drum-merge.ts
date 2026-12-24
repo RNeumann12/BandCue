@@ -337,8 +337,8 @@ function mergeChords(chords: string[], value: NoteValue): string {
     const children = childElements(inner(chord));
     const own = children.filter((child) => tagName(child) === "Note")
       .map((xml) => ({ xml, pitch: Number(/<pitch>(\d+)<\/pitch>/.exec(xml)?.[1]), chord: index }));
-    // The same drum in both voices is one note.
-    const kept = own.map((note) => notes.find((other) => other.pitch === note.pitch && other.chord !== index) ?? (notes.push(note), note));
+    // The same drum in both voices is one note. Pitch 0 is no drum but a lost one, see mscx-drum-staves.ts.
+    const kept = own.map((note) => notes.find((other) => other.pitch === note.pitch && note.pitch > 0 && other.chord !== index) ?? (notes.push(note), note));
     for (const child of children) {
       const tag = tagName(child);
       if (tag === "Note" || OWN_CHORD_TAGS.has(tag) || (index > 0 && FIRST_CHORD_TAGS.has(tag))) {

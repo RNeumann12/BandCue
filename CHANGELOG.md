@@ -19,7 +19,6 @@
 - **Score view: no more needless small rests in the drums.** Drums that the band's own MuseScore
   files write in two voices (hands and feet) are now shown in one, so the kick no longer drags 8th,
   16th and 32nd rests along while the hi-hat plays on. No hit moves and the files stay as they are.
-  Exports are made anew once (exporter version 13).
 
 - **Score view: read the current MuseScore song on any tablet in the room.** The companion page now
   shows the notes of the current MuseScore song with a cursor that stands on the note being played:
@@ -59,6 +58,18 @@
 
 ### Fixed
 
+- **Score view: no more blank or missing instruments.** An instrument that is hidden in the
+  MuseScore score had empty pages, often the drums, and a score saved by MuseScore 4.4 or 4.5 only
+  offered *Full score*. An export that MuseScore did not finish was also kept as if it were complete.
+  Now every instrument with notes has its pages; an unfinished export is completed in a second run
+  or reported as failed and tried again, and long songs get more time. Every score is exported again
+  once.
+- **Score view: drums that a score keeps as piano notes or tab read as drums.** Scores that came from
+  older Guitar Pro or Songsterr files often have the drums on a piano or tab staff, one low note per
+  drum, and the drummer got just that. Their part now has a percussion staff with the right lines and
+  noteheads and its drum key, also when it is only named after the drummer. Notes such a file moved or
+  lost are put back: a snare far above the staff is a snare again, and a cymbal without its number (drawn
+  far below the staff) is read as a crash. The full score stays as the band wrote it.
 - **Losing the connection no longer hides the notes.** In *Notes only* the "Lost the connection"
   banner stretched over the whole height of the notes while the band kept playing. The notes now
   stay readable: the score bar's *Offline – reconnecting* pill says so, and on the room page the

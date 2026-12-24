@@ -22,8 +22,13 @@ export function drumStemsDown(xml: string, staffNumbers: number[]): string {
   const head = xml.slice(0, musicStart).replace(/<Part id="[^"]+">[\s\S]*?<\/Part>/g, (part) =>
     /<StaffType group="percussion"/.test(part) ? withDrumsetStemsDown(part) : part);
   const music = xml.slice(musicStart).replace(/<Staff id="(\d+)">[\s\S]*?(?=<Staff id="|<\/Score>)/g, (staff, number: string) =>
-    staffNumbers.includes(Number(number)) ? staff.replace(/<Chord>[\s\S]*?<\/Chord>/g, stemDown) : staff);
+    staffNumbers.includes(Number(number)) ? staff.replace(/<Measure\b[\s\S]*?<\/Measure>/g, barStemsDown) : staff);
   return head + music;
+}
+
+/** A bar still in two voices keeps its stems, or the beams of both would run through each other. */
+function barStemsDown(measure: string): string {
+  return (measure.match(/<voice>/g) ?? []).length > 1 ? measure : measure.replace(/<Chord>[\s\S]*?<\/Chord>/g, stemDown);
 }
 
 function withDrumsetStemsDown(part: string): string {
@@ -38,10 +43,15 @@ function setTag(body: string, tag: string, value: string): string {
 
 /** One chord with its stem down (MuseScore's own `<StemDirection>` property). */
 export function stemDown(chord: string): string {
+  return withStem(chord, "down");
+}
+
+export function withStem(chord: string, direction: "up" | "down"): string {
+  const stem = `<StemDirection>${direction}</StemDirection>`;
   if (/<StemDirection>[^<]*<\/StemDirection>/.test(chord)) {
-    return chord.replace(/<StemDirection>[^<]*<\/StemDirection>/, "<StemDirection>down</StemDirection>");
+    return chord.replace(/<StemDirection>[^<]*<\/StemDirection>/, stem);
   }
   return /<\/durationType>/.test(chord)
-    ? chord.replace("</durationType>", "</durationType>\n            <StemDirection>down</StemDirection>")
-    : chord.replace("<Chord>", "<Chord>\n            <StemDirection>down</StemDirection>");
+    ? chord.replace("</durationType>", `</durationType>\n            ${stem}`)
+    : chord.replace("<Chord>", `<Chord>\n            ${stem}`);
 }
