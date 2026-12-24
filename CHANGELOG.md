@@ -77,6 +77,10 @@
   already on its way still went out on the old downbeat, and MuseScore started alone. It is now
   called off however late the Stop comes. With the plugin attached, the same Stop no longer leaves a
   false *accepted play but never confirmed it* behind.
+- **A Songsterr tab in the background no longer loses track of an overruled Play.** When two commands
+  waited in a hidden tab at once (Stop and Play again in quick succession, or a Stop on a device with
+  a manual offset), the older one never finished. The tab then took a command to be on its way for
+  good, and an iPad did not unlock its audio for later songs until the page was reloaded.
 - **Play no longer needs a desktop adapter.** A room of only the host and companions (phones,
   tablets reading the score view) can now start a song: the room's clock, count-in and score cursor
   run without MuseScore or Songsterr attached. The coordinator always accepted such a Play; only

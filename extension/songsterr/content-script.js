@@ -680,14 +680,21 @@ function isDocumentHidden() {
 }
 
 let unthrottledChannel;
+// Who posted each message still on its way, in order. Two waits can overlap (a
+// newer command arriving during a count-in), and each message has to wake the
+// wait that posted it: with a single slot, the older wait never woke again.
+const unthrottledYields = [];
 /** Resolves on the next message-channel task, which hidden-tab throttling does not delay. */
 function yieldUnthrottled() {
   if (typeof MessageChannel !== "function") {
     return new Promise((resolve) => setTimeout(resolve, 0));
   }
-  unthrottledChannel ??= new MessageChannel();
+  if (!unthrottledChannel) {
+    unthrottledChannel = new MessageChannel();
+    unthrottledChannel.port1.onmessage = () => unthrottledYields.shift()?.();
+  }
   return new Promise((resolve) => {
-    unthrottledChannel.port1.onmessage = () => resolve(undefined);
+    unthrottledYields.push(() => resolve(undefined));
     unthrottledChannel.port2.postMessage(undefined);
   });
 }

@@ -1712,6 +1712,27 @@ describe("Songsterr downbeat timing", () => {
     expect(onTimersMs).toBeGreaterThan(800);
   });
 
+  it("answers a Play that a Stop overruled while the tab was hidden", async () => {
+    const play = new FakeElement("", { id: "control-play" });
+    const { context, evaluate } = loadContentScript({ elements: [play] });
+    const tab = hiddenTabOnVirtualTime(context);
+    const send = (message: object) => new Promise<any>((resolve) =>
+      context.chrome.runtime.onMessage.listener({ type: "bandcueTransport", ...message }, {}, resolve));
+
+    // Both wait at the same time: the Play for its downbeat, the Stop for this
+    // device's manual offset (without one, a Stop is due at once).
+    const pendingPlay = send({ action: "play", resetBeforePlay: true, tempoPercent: 100, dueLocalAt: tab.now() + 600 });
+    const pendingStop = send({ action: "stop", dueLocalAt: tab.now() + 200 });
+    const [playResult, stop] = await tab.settle(Promise.all([pendingPlay, pendingStop]));
+
+    expect(stop.superseded).toBeUndefined();
+    expect(stop.timing.wakeLatenessMs).toBeLessThan(5);
+    expect(playResult).toMatchObject({ ok: false, superseded: true });
+    expect(play.clicks).toBe(0);
+    // Left standing, this would block audio priming until the page reloads.
+    expect(evaluate("transportCommandPending")).toBe(false);
+  });
+
   it("returns immediately when no downbeat was scheduled", async () => {
     const { context } = loadContentScript();
 
