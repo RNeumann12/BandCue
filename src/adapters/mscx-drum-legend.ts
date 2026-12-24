@@ -3,6 +3,8 @@
 // of its own that MuseScore engraves like the part itself, so the key looks
 // exactly like the notes it explains.
 
+import { mapPartStaves, showStaff } from "./mscx-part-staves.js";
+
 export interface DrumKeyEntry {
   pitch: number;
   name: string;
@@ -93,11 +95,8 @@ export function buildDrumLegend(xml: string, partId: string, staffNumbers: numbe
   if (!entries.length || !part || firstPart < 0 || lastPart < 0) {
     return undefined;
   }
-  let index = 0;
-  const onePart = part
-    .replace(/\n?[ \t]*<show>0<\/show>/, "")
-    .replace(/[ \t]*<Staff>[\s\S]*?<\/Staff>\n?/g, (staff) => (index++ === staffIndex ? staff : ""))
-    .replace(/<isStaffVisible>0<\/isStaffVisible>/, "<isStaffVisible>1</isStaffVisible>");
+  const onePart = mapPartStaves(part.replace(/\n?[ \t]*<show>0<\/show>/, ""),
+    (staff, index) => (index === staffIndex ? showStaff(staff) : ""));
   // A big kit takes two (or more) rows, so every name has room on its own line.
   const rows = Math.ceil(entries.length / ONE_LINE_OF_NAMES);
   const perRow = Math.ceil(entries.length / rows);

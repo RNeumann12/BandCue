@@ -447,8 +447,9 @@ match Open Song uses), the current song first:
    otherwise the staff with the notes is switched to the other kind (and its clefs to TAB or the
    octave clef), and MuseScore works out frets from pitches or pitches from frets. Every other
    instrument reads from notes, even when an import stored it as tab (Guitar Pro imports often
-   put vocals on a tab staff). An instrument the score hides still gets its copy; one without a
-   single note does not. Multimeasure rests are turned off.
+   put vocals on a tab staff). An instrument the score hides still gets its copy, in which its
+   staves are shown again (MuseScore hides them along with the instrument); one without a single
+   note does not. Multimeasure rests are turned off.
 3. One `MuseScore4.exe -j job.json` run exports SVG pages plus `mpos` (measure positions) and
    `spos` (note/rest segment positions) for the full score and every copy.
 
@@ -462,12 +463,17 @@ score's measures and timing by construction.
 5. Uploads the files gzipped to `/api/scores/<scoreId>/…`, manifest last, and reports the song as
    `ready` in `adapterStatus.scores`.
 
-A score whose file changes is exported again under a new id; a cached export is only uploaded
-(after a `HEAD` shows the coordinator lacks it), and every export is confirmed again after the
-helper reconnects. A real 4-instrument song takes ~8–15 s, a small one ~2 s. The CLI export works
-while the MuseScore GUI is open (verified on 4.7.5). To keep the CPU free for playback, exports run
-only while the room is stopped and not armed, never during a song change, and not while the
-helper's MuseScore warm-up is still looking for a running MuseScore.
+**All or nothing.** An export is cached and uploaded only when every planned voice has all its
+files. If MuseScore crashes or runs out of time (30 s per conversion, at least 3 minutes), one more
+run does what is missing; if a voice is still missing after that, the export fails, the helper's
+report names the missing instruments, and it is tried again later. Only a drum key may be missing.
+
+A score whose file changes is exported again under a new id; a cached export is only uploaded (after
+a `HEAD` shows the coordinator lacks it), and every export is confirmed again after the helper
+reconnects. A real 4-instrument song takes ~8–15 s, a small one ~2 s, one with 9 instruments 1–5
+minutes. The CLI export works while the MuseScore GUI is open (verified on 4.7.5). To keep the CPU
+free for playback, exports run only while the room is stopped and not armed, never during a song
+change, and not while the helper's MuseScore warm-up is still looking for a running MuseScore.
 
 **Why the timing is trustworthy.** MuseScore's `mpos` export lists the measures *in playback
 order*: repeats, voltas, D.S./D.C. and Coda jumps are already unrolled, and every pass carries its

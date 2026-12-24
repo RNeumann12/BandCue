@@ -74,6 +74,20 @@ describe("buildDrumLegend", () => {
     expect(legend).toMatch(/<\/Score>\s*<\/museScore>\s*$/);
   });
 
+  it("shows the kit's staff when the score hides it", () => {
+    const second = buildDrumLegend(SCORE, "2", [3], 1)!;
+    expect(second.match(/<Staff>/g)).toHaveLength(1);
+    expect(second).not.toContain("<isStaffVisible>0</isStaffVisible>");
+  });
+
+  it("finds the kit's staff in a score saved by MuseScore 4.4 or 4.5, which numbers them", () => {
+    let number = 0;
+    const numbered = SCORE.replace(/<Staff>/g, () => `<Staff id="${++number}">`);
+    const kit = /<Part id="2">[\s\S]*<\/Part>/.exec(buildDrumLegend(numbered, "2", [2], 0)!)![0];
+    expect(kit.match(/<Staff\b[^>]*>/g)).toEqual(['<Staff id="2">']);
+    expect(kit).not.toContain("isStaffVisible");
+  });
+
   it("writes one measure of a quarter note per drum, stems down, named underneath", () => {
     expect(legend).toContain('<Measure len="3/4">');
     expect(legend.match(/<StemDirection>down<\/StemDirection>/g)).toHaveLength(3);
