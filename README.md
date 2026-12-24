@@ -567,7 +567,9 @@ count-in bar that Songsterr does not have, so the score view finds how many bars
 (*View › Songsterr bar 1 is band bar*, *Auto* by default; set it by hand when it guesses wrong) and
 runs the Songsterr cursor on the band's bars and tempo. It counts the count-in bar in, shows the
 band's bar numbers, and does not drift where Songsterr's tempo differs. Imported drum parts look
-like Songsterr's: every stem down, drums played together on one stem, beams below the staff. Every
+like Songsterr's: every stem down, drums played together on one stem, beams below the staff. Drums
+of the band's own MuseScore files that are written in two voices (hands and feet) are shown the same
+way, without the small rests a second voice brings along; the file itself stays as it is. Every
 drum part opens with a *Drum key* naming each line and notehead (Kick, Snare, Hi-Hat, Crash, …). After the import nothing goes online again: the coordinator
 keeps the files and serves them with the MuseScore laptop switched off. Import again when the tab
 changes on Songsterr (the newer import replaces the older one). The imports travel with the

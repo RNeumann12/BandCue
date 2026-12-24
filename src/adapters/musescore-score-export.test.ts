@@ -9,6 +9,7 @@ import {
   buildScoreTiming,
   cropDrumLegendSvg,
   svgContentBounds,
+  drumsInOneVoice,
   exportFiles,
   parsePositionsXml,
   planVoices,
@@ -247,6 +248,24 @@ describe("voices", () => {
     expect(voice("part-4").drums).toEqual({ partId: "4", staffNumbers: [instruments[3]!.staves.find((staff) => staff.notes > 0)!.number], staffIndex: 0 });
     expect(voice("part-2-notes").drums).toBeUndefined();
     expect(voice("score").drums).toBeUndefined();
+  });
+
+  it("puts the band's own two-voice drums into one voice, stems down, and nothing else", () => {
+    const hit = (pitch: number) => `<Chord><durationType>half</durationType><Note><pitch>${pitch}</pitch></Note></Chord>`;
+    const pause = "<Rest><durationType>half</durationType></Rest>";
+    const written = `<museScore><Score>
+      <Part id="1"><Staff><StaffType group="percussion"/></Staff><Instrument id="drumset"></Instrument></Part>
+      <Part id="2"><Staff><StaffType group="pitched"/></Staff><Instrument id="piano"></Instrument></Part>
+      <Staff id="1"><Measure><voice>${hit(42)}${hit(42)}</voice><voice>${pause}${hit(36)}</voice></Measure></Staff>
+      <Staff id="2"><Measure><voice>${hit(64)}${pause}</voice><voice>${pause}${hit(60)}</voice></Measure></Staff>
+      </Score></museScore>`;
+    const exported = drumsInOneVoice(written);
+    const drums = exported.slice(exported.indexOf('<Staff id="1">'), exported.indexOf('<Staff id="2">'));
+    expect(drums.match(/<voice>/g)).toHaveLength(1);
+    expect(drums).not.toContain("<Rest>");
+    expect(drums.match(/<StemDirection>down</g)).toHaveLength(2);
+    const piano = (xml: string) => xml.slice(xml.indexOf('<Staff id="2">'));
+    expect(piano(exported)).toBe(piano(written));
   });
 
   it("builds one conversion job entry per voice", () => {

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { entryContent, forcePageLayout, readZipEntries, rewriteZipText } from "./mscz-page-layout.js";
 import { buildDrumLegend, drumLegendStyle } from "./mscx-drum-legend.js";
 import { restoreDrumArticulations } from "./mscx-drum-articulations.js";
+import { mergeDrumVoices } from "./mscx-drum-merge.js";
 import { drumStemsDown } from "./mscx-drum-stems.js";
 import type {
   ScoreExportReport,
@@ -30,9 +31,10 @@ import type {
 /**
  * Bump when the export output changes shape, so cached exports are redone. The
  * helper reports it, and a room served by helpers of different versions keeps
- * the newest one's exports.
+ * the newest one's exports. (11 and 12 belong to changes made side by side with
+ * 13; no two of them may share a number, or one would reuse the other's exports.)
  */
-export const SCORE_EXPORTER_VERSION = 10;
+export const SCORE_EXPORTER_VERSION = 13;
 /** `mpos`/`spos` coordinates are 12 times MuseScore's SVG units (verified on 4.7.5). */
 export const POSITION_UNITS_PER_SVG_UNIT = 12;
 const MUSESCORE_RUN_TIMEOUT_MS = 180_000;
@@ -645,7 +647,7 @@ export async function exportScore(source: ScoreExportSource, options: ScoreExpor
   const work = await mkdtemp(join(tmpdir(), "bandcue-export-"));
   try {
     const layout = forcePageLayout(content) ?? content;
-    const paged = source.force ? prepareImport(layout) : layout;
+    const paged = source.force ? prepareImport(layout) : prepareOwnScore(layout);
     const scoreEntry = readZipEntries(paged).find((entry) => isScoreFile(entry.name));
     if (!scoreEntry) {
       throw new Error("No score inside the .mscz.");
@@ -736,17 +738,36 @@ export async function exportScore(source: ScoreExportSource, options: ScoreExpor
 /**
  * A converted Guitar Pro import, made to read like Songsterr: its drum kits get
  * back the drums MuseScore's import flattened (rimshots, half-open hi-hats,
- * chokes -- see restoreDrumArticulations) and every stem down (see
- * drumStemsDown). The band's own MuseScore files are exported as they are written.
+ * chokes -- see restoreDrumArticulations), one voice in the few bars that have
+ * two, and every stem down (see drumStemsDown).
  */
 function prepareImport(mscz: Buffer): Buffer {
   return rewriteZipText(mscz, isScoreFile, (xml) => {
-    const drumStaves = readScoreInstruments(xml)
-      .flatMap((instrument) => instrument.staves)
-      .filter((staff) => staff.kind === "percussion")
-      .map((staff) => staff.number);
-    return drumStemsDown(restoreDrumArticulations(xml, drumStaves), drumStaves);
+    const staves = drumStaves(xml);
+    return drumStemsDown(mergeDrumVoices(restoreDrumArticulations(xml, staves), staves).xml, staves);
   }) ?? mscz;
+}
+
+/**
+ * The band's own MuseScore file, exported as it is written except for its drums:
+ * they are read in one voice without the small rests a second voice (or a short
+ * hit) brings along, see mergeDrumVoices. A part that had two voices gets every
+ * stem down, like an import's: its stems would point up and down at random.
+ */
+function prepareOwnScore(mscz: Buffer): Buffer {
+  return rewriteZipText(mscz, isScoreFile, drumsInOneVoice) ?? mscz;
+}
+
+export function drumsInOneVoice(xml: string): string {
+  const merged = mergeDrumVoices(xml, drumStaves(xml), { fillShortRests: true });
+  return drumStemsDown(merged.xml, merged.mergedStaves);
+}
+
+function drumStaves(xml: string): number[] {
+  return readScoreInstruments(xml)
+    .flatMap((instrument) => instrument.staves)
+    .filter((staff) => staff.kind === "percussion")
+    .map((staff) => staff.number);
 }
 
 async function collectVoice(

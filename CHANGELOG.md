@@ -16,6 +16,10 @@
   split into hands up / feet down before). Every drum part opens with a *Drum key*: one note per
   drum the song plays, on its line and with its notehead, named (Kick, Snare, Hi-Hat, Crash, …),
   engraved by MuseScore like the part itself.
+- **Score view: no more needless small rests in the drums.** Drums that the band's own MuseScore
+  files write in two voices (hands and feet) are now shown in one, so the kick no longer drags 8th,
+  16th and 32nd rests along while the hi-hat plays on. No hit moves and the files stay as they are.
+  Exports are made anew once (exporter version 13).
 
 - **Score view: read the current MuseScore song on any tablet in the room.** The companion page now
   shows the notes of the current MuseScore song with a cursor that stands on the note being played:

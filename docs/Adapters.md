@@ -440,7 +440,8 @@ match Open Song uses), the current song first:
 
 1. Copies the score and, if it was saved in continuous view, rewrites the copy's layout mode to
    pages: a continuous score exports as one page several metres wide, which no tablet can show.
-   Nothing else in the file changes (`mscz-page-layout.ts`).
+   In the same copy the drums are put into one voice (see *Drums in one voice* below). Nothing else
+   changes (`mscz-page-layout.ts`).
 2. Writes one more copy per instrument, in which every other instrument is hidden
    (`<show>0</show>`). Guitars and basses get two copies, one as notes and one as tab: a staff of
    the wanted kind that has notes is kept and the other kind hidden (`<isStaffVisible>0`);
@@ -500,6 +501,18 @@ song. Before the import's first bar the view counts in. For imports only, the ex
 every drum stem down, as Songsterr draws drums: one voice, so drums played together share one stem
 and beams run below the staff (`src/adapters/mscx-drum-stems.ts`); those exports carry their own id
 (`IMPORT_PREPARATION_VERSION`).
+
+**Drums in one voice.** Scores often write drums in two voices, hands up and feet down. Each voice
+has to fill its bar, so the kick drags small rests along while the hi-hat plays on. The exporter
+merges such bars into one voice (`src/adapters/mscx-drum-merge.ts`), in the band's own scores and in
+the few import bars that have two voices: hits at the same moment become one chord, a held note ends
+where the next drum comes in, and a rest is left only where nobody plays. In the band's own scores a
+hit followed by a short rest is also written up to the next hit or the end of the beat (16th note +
+16th rest = eighth note); imports keep their one-voice bars as Songsterr shows them. A part that had
+two voices gets its stems down. No hit moves, and the band's file is never changed. A bar the merge
+does not understand (a repeated-bar sign, a tremolo between two notes, a tuplet against notes that do
+not fall on it, notes that overlap in one voice) is exported as written. Only staves MuseScore itself
+treats as drums are merged, so anything that turns another staff into a drum staff has to run first.
 
 **Drum key.** Every drum part (imports and the band's own scores, and the full score of a
 drums-only score such as the drummer's own tab) gets a key: a one-measure score
