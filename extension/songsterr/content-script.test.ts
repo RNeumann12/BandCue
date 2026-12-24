@@ -1633,6 +1633,60 @@ describe("Songsterr audio priming on iPadOS", () => {
   });
 });
 
+/**
+ * Puts the page on a clock and an event loop the test controls, in a hidden tab
+ * as Chrome runs one: message-channel tasks come promptly, timers no sooner than
+ * a second later. Time moves only by what the script does, never by how busy this
+ * machine is. That matters here: under a full test run Node alone can take 250 ms
+ * to deliver a process's first channel message, which browsers do in under 1 ms.
+ */
+function hiddenTabOnVirtualTime(context: any) {
+  const CLOCK_READ_MS = 0.1;
+  const CHANNEL_TASK_MS = 1;
+  const HIDDEN_TIMER_CLAMP_MS = 1000;
+  let now = 1_000_000;
+  const tasks: Array<{ at: number; run: () => void }> = [];
+
+  context.document.visibilityState = "hidden";
+  // Reading the clock costs a little, or a busy-wait would never end.
+  context.Date = { now: () => (now += CLOCK_READ_MS) };
+  context.setTimeout = (run: () => void, ms = 0) =>
+    tasks.push({ at: now + Math.max(ms, HIDDEN_TIMER_CLAMP_MS), run });
+  context.MessageChannel = class {
+    port1: { onmessage?: () => void } = {};
+    port2 = {
+      postMessage: () => {
+        tasks.push({ at: now + CHANNEL_TASK_MS, run: () => this.port1.onmessage?.() });
+      }
+    };
+  };
+
+  return {
+    now: () => now,
+    /** Runs tasks in the order they fall due until the promise settles. */
+    async settle<T>(promise: Promise<T>): Promise<T> {
+      let settled = false;
+      const done = () => {
+        settled = true;
+      };
+      promise.then(done, done);
+      for (;;) {
+        // Lets every promise callback of the last task run before the next one.
+        await new Promise((resolve) => setImmediate(resolve));
+        if (settled) {
+          return promise;
+        }
+        const next = tasks.sort((a, b) => a.at - b.at).shift();
+        if (!next) {
+          throw new Error("The script is waiting for something this tab never delivers");
+        }
+        now = Math.max(now, next.at);
+        next.run();
+      }
+    }
+  };
+}
+
 describe("Songsterr downbeat timing", () => {
   it("reports how late the wait actually woke up", async () => {
     const { context } = loadContentScript();
@@ -1644,17 +1698,39 @@ describe("Songsterr downbeat timing", () => {
 
   it("does not rely on throttled timers while the tab is hidden", async () => {
     const { context } = loadContentScript();
-    context.document.visibilityState = "hidden";
-    // A hidden tab's timers are clamped to >= 1 s; model the worst case, a timer
-    // that does not fire within the count-in at all.
-    context.setTimeout = () => 0;
-    context.MessageChannel = MessageChannel;
+    const tab = hiddenTabOnVirtualTime(context);
 
-    const due = Date.now() + 120;
-    const latenessMs = await context.waitUntilLocalTime(due);
+    const latenessMs = await tab.settle<number>(context.waitUntilLocalTime(tab.now() + 120));
 
     expect(latenessMs).toBeGreaterThanOrEqual(0);
-    expect(latenessMs).toBeLessThan(20);
+    expect(latenessMs).toBeLessThan(5);
+
+    // The comparison that gives the limit its meaning: sleeping on a timer, as a
+    // visible tab does, misses the same downbeat by most of a second in here.
+    context.document.visibilityState = "visible";
+    const onTimersMs = await tab.settle<number>(context.waitUntilLocalTime(tab.now() + 120));
+    expect(onTimersMs).toBeGreaterThan(800);
+  });
+
+  it("answers a Play that a Stop overruled while the tab was hidden", async () => {
+    const play = new FakeElement("", { id: "control-play" });
+    const { context, evaluate } = loadContentScript({ elements: [play] });
+    const tab = hiddenTabOnVirtualTime(context);
+    const send = (message: object) => new Promise<any>((resolve) =>
+      context.chrome.runtime.onMessage.listener({ type: "bandcueTransport", ...message }, {}, resolve));
+
+    // Both wait at the same time: the Play for its downbeat, the Stop for this
+    // device's manual offset (without one, a Stop is due at once).
+    const pendingPlay = send({ action: "play", resetBeforePlay: true, tempoPercent: 100, dueLocalAt: tab.now() + 600 });
+    const pendingStop = send({ action: "stop", dueLocalAt: tab.now() + 200 });
+    const [playResult, stop] = await tab.settle(Promise.all([pendingPlay, pendingStop]));
+
+    expect(stop.superseded).toBeUndefined();
+    expect(stop.timing.wakeLatenessMs).toBeLessThan(5);
+    expect(playResult).toMatchObject({ ok: false, superseded: true });
+    expect(play.clicks).toBe(0);
+    // Left standing, this would block audio priming until the page reloads.
+    expect(evaluate("transportCommandPending")).toBe(false);
   });
 
   it("returns immediately when no downbeat was scheduled", async () => {
