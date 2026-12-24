@@ -22,6 +22,13 @@ export function insertIntoStaff(staff: string, xml: string): string {
   return staff.replace(/^<Staff(?:\s[^>]*)?>/, (open) => `${open}\n        ${xml}`);
 }
 
+/** The staff definition as another kind of staff; the old kind's clef goes with it. */
+export function withStaffType(staff: string, staffType: string): string {
+  const bare = staff.replace(/\s*<defaultClef>[^<]*<\/defaultClef>/, "");
+  const old = /<StaffType\b[\s\S]*?<\/StaffType>/;
+  return old.test(bare) ? bare.replace(old, staffType) : insertIntoStaff(bare, staffType);
+}
+
 /**
  * MuseScore hides the staves of an instrument along with the instrument, so
  * showing the instrument again (dropping its `<show>0</show>`) is not enough.

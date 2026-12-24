@@ -38,10 +38,15 @@ function setTag(body: string, tag: string, value: string): string {
 
 /** One chord with its stem down (MuseScore's own `<StemDirection>` property). */
 export function stemDown(chord: string): string {
+  return withStem(chord, "down");
+}
+
+export function withStem(chord: string, direction: "up" | "down"): string {
+  const stem = `<StemDirection>${direction}</StemDirection>`;
   if (/<StemDirection>[^<]*<\/StemDirection>/.test(chord)) {
-    return chord.replace(/<StemDirection>[^<]*<\/StemDirection>/, "<StemDirection>down</StemDirection>");
+    return chord.replace(/<StemDirection>[^<]*<\/StemDirection>/, stem);
   }
   return /<\/durationType>/.test(chord)
-    ? chord.replace("</durationType>", "</durationType>\n            <StemDirection>down</StemDirection>")
-    : chord.replace("<Chord>", "<Chord>\n            <StemDirection>down</StemDirection>");
+    ? chord.replace("</durationType>", `</durationType>\n            ${stem}`)
+    : chord.replace("<Chord>", `<Chord>\n            ${stem}`);
 }

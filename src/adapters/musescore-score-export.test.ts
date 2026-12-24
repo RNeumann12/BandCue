@@ -24,6 +24,7 @@ import {
   type MuseScoreRunner,
   type ScoreExportSource
 } from "./musescore-score-export.js";
+import { buildDrumLegend } from "./mscx-drum-legend.js";
 import { rewriteZipText } from "./mscz-page-layout.js";
 import type { ScoreManifest, ScoreTiming } from "../shared/protocol.js";
 
@@ -320,6 +321,45 @@ describe("voices", () => {
   });
 });
 
+describe("drums a score keeps as tab", () => {
+  // The drummer's part of IMPORTED as older imports leave it: named after the
+  // player, a piano on a tab staff, its strings all tuned alike.
+  const xml = IMPORTED.replace(partOf(IMPORTED, "4"), `<Part id="4">
+      <show>0</show>
+      <Staff>
+        <StaffType group="tablature"><name>tab6StrFull</name></StaffType>
+        <isStaffVisible>0</isStaffVisible>
+        </Staff>
+      <trackName>Bass Player's Brother</trackName>
+      <Instrument id="piano"><instrumentId>keyboard.piano</instrumentId>
+        <StringData>${"<string>12</string>".repeat(6)}</StringData></Instrument>
+      </Part>`);
+  const instruments = readScoreInstruments(xml);
+  const voices = planVoices(instruments);
+
+  it("offers them once, as drums with a key", () => {
+    expect(instruments.map((instrument) => instrument.unwrittenDrums)).toEqual([false, false, false, true, false]);
+    expect(voices.filter((plan) => plan.instrument === "part-4")).toEqual([
+      expect.objectContaining({ stem: "part-4", notation: undefined, drums: { partId: "4", staffNumbers: [5], staffIndex: 0 } })
+    ]);
+  });
+
+  it("writes them on a percussion staff in their own voice only", () => {
+    const own = voices.find((plan) => plan.stem === "part-4")!.transform(xml);
+    expect(partOf(own, "4")).toContain('<StaffType group="percussion">');
+    expect(partOf(own, "4")).not.toMatch(/<show>0|isStaffVisible/);
+    expect(partOf(own, "1")).toContain("<show>0</show>");
+    expect(buildDrumLegend(own, "4", [5])).toContain("<Lyrics><text>Kick</text></Lyrics>");
+    expect(voices[0]!.transform(xml)).toBe(xml);
+    expect(voices.find((plan) => plan.stem === "part-2-tab")!.transform(xml)).toContain("<name>tab6StrFull</name>");
+  });
+
+  it("gives a score of nothing but such drums a voice beside the full score", () => {
+    const drumsOnly = planVoices(instruments.filter((instrument) => instrument.id === "4"));
+    expect(drumsOnly.map((plan) => [plan.stem, plan.drums?.partId])).toEqual([["score", undefined], ["part-4", "4"]]);
+  });
+});
+
 describe("a score saved by MuseScore 4.4 or 4.5", () => {
   const instruments = readScoreInstruments(SAVED_BY_4_50);
   const voices = planVoices(instruments);
@@ -386,8 +426,9 @@ describe("exportScore", { timeout: 30_000 }, () => {
     const dir = mkdtempSync(join(tmpdir(), "bandcue-export-test-"));
     folders.push(dir);
     const absolutePath = join(dir, "Song.mscz");
-    writeFileSync(absolutePath, rewriteZipText(readFileSync(join(EXAMPLES, "timing-example.mscz")),
-      (name) => name.endsWith(".mscx"), () => SONG)!);
+    const write = (song: string) => writeFileSync(absolutePath, rewriteZipText(readFileSync(join(EXAMPLES, "timing-example.mscz")),
+      (name) => name.endsWith(".mscx"), () => song)!);
+    write(SONG);
     const cacheDir = join(dir, "cache");
     const runs: { forced: boolean; stems: string[] }[] = [];
     const timeouts: number[] = [];
@@ -408,7 +449,7 @@ describe("exportScore", { timeout: 30_000 }, () => {
       return { code: limit < job.length ? null : 0, stdout: "", stderr: "" };
     };
     const source = { absolutePath, relativePath: "Song.mscz", title: "Song" };
-    return { cacheDir, runs, timeouts, exportIt: () => exportScore(source, { cacheDir, executable: "MuseScore4.exe", run }) };
+    return { cacheDir, runs, timeouts, write, exportIt: () => exportScore(source, { cacheDir, executable: "MuseScore4.exe", run }) };
   }
 
   it("exports every instrument in one run and caches the result", async () => {
@@ -419,6 +460,16 @@ describe("exportScore", { timeout: 30_000 }, () => {
     expect(exported.files.every((file) => existsSync(join(exported.dir, file)))).toBe(true);
     expect(await exportIt()).toEqual(exported);
     expect(runs).toEqual([{ forced: false, stems: JOB }]);
+  });
+
+  it("makes the key of drums on a tab staff from the drums it writes for them", async () => {
+    const { runs, write, exportIt } = setup();
+    write(SONG.replaceAll('<StaffType group="percussion"><name>perc5Line</name>', '<StaffType group="tablature"><name>tab6StrFull</name>')
+      .replace(/<Drum pitch[\s\S]*?<\/Drum>/, ""));
+    const { manifest } = await exportIt();
+    expect(manifest.parts.map((part) => part.id)).toEqual(VOICES);
+    expect(manifest.parts.find((part) => part.id === "part-2")!.legend?.file).toBe("part-2-key.svg");
+    expect(runs[0]!.stems).toContain("key-part-2");
   });
 
   it("does the rest in a second run when MuseScore dies half-way", async () => {

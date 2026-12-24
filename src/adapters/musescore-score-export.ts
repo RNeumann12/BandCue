@@ -8,7 +8,8 @@ import { entryContent, forcePageLayout, readZipEntries, rewriteZipText } from ".
 import { buildDrumLegend, drumLegendStyle } from "./mscx-drum-legend.js";
 import { restoreDrumArticulations } from "./mscx-drum-articulations.js";
 import { drumStemsDown } from "./mscx-drum-stems.js";
-import { hideStaff, insertIntoStaff, mapPartStaves, partStaves, showStaff } from "./mscx-part-staves.js";
+import { hasLostDrums, isUnwrittenDrumPart, writeAsDrums } from "./mscx-drum-staves.js";
+import { hideStaff, mapPartStaves, partStaves, showStaff, withStaffType } from "./mscx-part-staves.js";
 import type {
   ScoreExportReport,
   ScoreManifest,
@@ -33,7 +34,7 @@ import type {
  * helper reports it, and a room served by helpers of different versions keeps
  * the newest one's exports.
  */
-export const SCORE_EXPORTER_VERSION = 11;
+export const SCORE_EXPORTER_VERSION = 12;
 /** `mpos`/`spos` coordinates are 12 times MuseScore's SVG units (verified on 4.7.5). */
 export const POSITION_UNITS_PER_SVG_UNIT = 12;
 const MUSESCORE_RUN_TIMEOUT_MS = 180_000;
@@ -311,8 +312,10 @@ export interface ScoreInstrument {
   strings: number;
   /** Hidden in the full score; its own voice shows it anyway. */
   hidden: boolean;
-  /** Named like a drum kit but not on a percussion staff (some Guitar Pro imports): left as it is. */
+  /** Named like drums, but on a normal or tab staff with notes that are no drums: left as it is. */
   drumsByName: boolean;
+  /** Drums the score does not write as such (see mscx-drum-staves.ts): its own voice does. */
+  unwrittenDrums: boolean;
 }
 
 /**
@@ -321,13 +324,13 @@ export interface ScoreInstrument {
  */
 export function readScoreInstruments(xml: string): ScoreInstrument[] {
   const music = xml.slice(xml.lastIndexOf("</Part>"));
-  const notesOnStaff = (number: number) => {
+  const musicOfStaff = (number: number) => {
     const start = music.indexOf(`<Staff id="${number}">`);
     if (start < 0) {
-      return 0;
+      return "";
     }
     const next = music.indexOf("<Staff id=", start + 10);
-    return (music.slice(start, next < 0 ? undefined : next).match(/<Note>/g) ?? []).length;
+    return music.slice(start, next < 0 ? undefined : next);
   };
 
   let staffNumber = 0;
@@ -337,7 +340,7 @@ export function readScoreInstruments(xml: string): ScoreInstrument[] {
       staffNumber += 1;
       const group = /<StaffType group="([a-z]+)"/.exec(staff)?.[1];
       const kind: StaffKind = group === "tablature" || group === "percussion" ? group : "pitched";
-      return { number: staffNumber, kind, notes: notesOnStaff(staffNumber) };
+      return { number: staffNumber, kind, notes: (musicOfStaff(staffNumber).match(/<Note>/g) ?? []).length };
     });
     const instrumentId = /<instrumentId>([^<]*)<\/instrumentId>/.exec(body)?.[1] ?? "";
     const instrumentTag = /<Instrument id="([^"]*)"/.exec(body)?.[1] ?? "";
@@ -345,7 +348,9 @@ export function readScoreInstruments(xml: string): ScoreInstrument[] {
     const name = decodeXml(/<trackName>([^<]+)<\/trackName>/.exec(body)?.[1] ??
       /<longName>([^<]+)<\/longName>/.exec(body)?.[1] ?? `Instrument ${match[1]}`).trim().slice(0, 80);
     const percussion = staves.some((staff) => staff.kind === "percussion");
-    const drumsByName = !percussion && /drum|schlag|percussion/i.test(name);
+    const ownMusic = staves.map((staff) => musicOfStaff(staff.number)).join("");
+    const unwrittenDrums = percussion ? hasLostDrums(ownMusic) : isUnwrittenDrumPart(body, name, ownMusic);
+    const drumsByName = !percussion && !unwrittenDrums && /drum|schlag|percussion/i.test(name);
     // Imports do not always say what an instrument is: a "Guitar" can arrive as
     // a piano on a tab staff. A fretted instrument is one that says so, or one
     // named like it that has strings or a tab staff.
@@ -355,11 +360,12 @@ export function readScoreInstruments(xml: string): ScoreInstrument[] {
       id: match[1]!,
       name,
       staves,
-      fretted: !percussion && !drumsByName && looksFretted &&
+      fretted: !percussion && !unwrittenDrums && !drumsByName && looksFretted &&
         (strings > 0 || staves.some((staff) => staff.kind === "tablature")),
       strings: strings || (/bass/i.test(`${instrumentId} ${name}`) ? 4 : 6),
       hidden: /^\s*<show>0<\/show>/m.test(body),
-      drumsByName
+      drumsByName,
+      unwrittenDrums
     };
   });
 }
@@ -391,14 +397,14 @@ export function planVoices(instruments: ScoreInstrument[]): VoicePlan[] {
   const plans: VoicePlan[] = [{ stem: "score", name: "Full score", instrument: "score", transform: (xml) => xml }];
   // An instrument without a single note (an empty drum staff, say) is no voice.
   const playing = instruments.filter((instrument) => instrument.staves.some((staff) => staff.notes > 0));
-  if (playing.length < 2 && !playing.some((instrument) => instrument.fretted)) {
+  if (playing.length < 2 && !playing.some((instrument) => instrument.fretted || instrument.unwrittenDrums)) {
     // A drums-only score (the drummer's own tab) is its full score: the key goes there.
     const drums = playing[0] && drumKitOf(playing[0]);
     return drums ? [{ ...plans[0]!, drums }] : plans;
   }
   for (const instrument of playing) {
     const stem = `part-${instrument.id}`;
-    const isDrums = instrument.drumsByName || instrument.staves.every((staff) => staff.kind === "percussion");
+    const isDrums = instrument.drumsByName || instrument.unwrittenDrums || instrument.staves.every((staff) => staff.kind === "percussion");
     const notations: ("notes" | "tab" | undefined)[] = instrument.fretted ? ["notes", "tab"] : [isDrums ? undefined : "notes"];
     const drums = drumKitOf(instrument);
     for (const notation of notations) {
@@ -407,7 +413,7 @@ export function planVoices(instruments: ScoreInstrument[]): VoicePlan[] {
         name: instrument.name,
         instrument: stem,
         notation: instrument.fretted ? notation : undefined,
-        transform: (xml) => soloInstrument(xml, instrument, notation),
+        transform: (xml) => soloInstrument(instrument.unwrittenDrums ? asDrums(xml, instrument) : xml, instrument, notation),
         drums
       });
     }
@@ -415,9 +421,14 @@ export function planVoices(instruments: ScoreInstrument[]): VoicePlan[] {
   return plans;
 }
 
+function asDrums(xml: string, instrument: ScoreInstrument): string {
+  return writeAsDrums(xml, instrument.id, instrument.staves.filter((staff) => staff.notes > 0).map((staff) => staff.number));
+}
+
 /** The staff a drum key is made from: the instrument's first percussion staff with notes. */
 function drumKitOf(instrument: ScoreInstrument): VoicePlan["drums"] {
-  const kit = instrument.staves.findIndex((staff) => staff.kind === "percussion" && staff.notes > 0);
+  const kit = instrument.staves.findIndex((staff) =>
+    (staff.kind === "percussion" || instrument.unwrittenDrums) && staff.notes > 0);
   return kit >= 0 && !instrument.fretted
     ? { partId: instrument.id, staffNumbers: [instrument.staves[kit]!.number], staffIndex: kit }
     : undefined;
@@ -490,11 +501,7 @@ function convertStaff(staff: string, kind: StaffKind, strings: number): string {
   const staffType = kind === "tablature"
     ? `<StaffType group="tablature">\n          <name>tab${strings}StrCommon</name>\n          <lines>${strings}</lines>\n          </StaffType>`
     : "<StaffType group=\"pitched\">\n          <name>stdNormal</name>\n          </StaffType>";
-  const converted = /<StaffType\b[\s\S]*?<\/StaffType>/.test(staff)
-    ? staff.replace(/<StaffType\b[\s\S]*?<\/StaffType>/, staffType)
-    : insertIntoStaff(staff, staffType);
-  // A tab clef has no place on a staff of notes, and the reverse.
-  return converted.replace(/\s*<defaultClef>[^<]*<\/defaultClef>/, "");
+  return withStaffType(staff, staffType);
 }
 
 /** Multimeasure rests would fold measures together that the cursor counts one by one. */
@@ -719,7 +726,7 @@ export async function exportScore(source: ScoreExportSource, options: ScoreExpor
     const legends = new Map<string, string>();
     for (const voice of voices) {
       const legendXml = voice.drums &&
-        buildDrumLegend(scoreXml, voice.drums.partId, voice.drums.staffNumbers, voice.drums.staffIndex);
+        buildDrumLegend(voice.transform(scoreXml), voice.drums.partId, voice.drums.staffNumbers, voice.drums.staffIndex);
       const copy = legendXml && rewriteZipText(paged, (name) => isScoreFile(name) || name === "score_style.mss",
         (text) => (/<Score>/.test(text) ? legendXml : drumLegendStyle(text)));
       if (copy) {

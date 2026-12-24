@@ -54,6 +54,12 @@
   Now every instrument with notes has its pages; an unfinished export is completed in a second run
   or reported as failed and tried again, and long songs get more time. Every score is exported again
   once.
+- **Score view: drums that a score keeps as piano notes or tab read as drums.** Scores that came from
+  older Guitar Pro or Songsterr files often have the drums on a piano or tab staff, one low note per
+  drum, and the drummer got just that. Their part now has a percussion staff with the right lines and
+  noteheads and its drum key, also when it is only named after the drummer. Notes such a file moved or
+  lost are put back: a snare far above the staff is a snare again, and a cymbal without its number (drawn
+  far below the staff) is read as a crash. The full score stays as the band wrote it.
 - **Losing the connection no longer hides the notes.** In *Notes only* the "Lost the connection"
   banner stretched over the whole height of the notes while the band kept playing. The notes now
   stay readable: the score bar's *Offline – reconnecting* pill says so, and on the room page the

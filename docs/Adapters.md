@@ -449,7 +449,8 @@ match Open Song uses), the current song first:
    instrument reads from notes, even when an import stored it as tab (Guitar Pro imports often
    put vocals on a tab staff). An instrument the score hides still gets its copy, in which its
    staves are shown again (MuseScore hides them along with the instrument); one without a single
-   note does not. Multimeasure rests are turned off.
+   note does not. Multimeasure rests are turned off. A drum part the score keeps on a normal or
+   tab staff is written as drums in its own copy, see *Drums kept as notes* below.
 3. One `MuseScore4.exe -j job.json` run exports SVG pages plus `mpos` (measure positions) and
    `spos` (note/rest segment positions) for the full score and every copy.
 
@@ -506,6 +507,24 @@ song. Before the import's first bar the view counts in. For imports only, the ex
 every drum stem down, as Songsterr draws drums: one voice, so drums played together share one stem
 and beams run below the staff (`src/adapters/mscx-drum-stems.ts`); those exports carry their own id
 (`IMPORT_PREPARATION_VERSION`).
+
+**Drums kept as notes.** Scores that came from older Guitar Pro or Songsterr files often have the
+drums on a piano or tab staff, with the General MIDI drum number as the pitch (36 kick, 38 snare).
+For that part's own voice, `src/adapters/mscx-drum-staves.ts` makes it a percussion staff with a
+drumset, drops frets, strings, clefs and accidentals, and points the stems down (in a bar with two
+voices the higher one goes up). The full score, and a percussion staff the band wrote, stay as they are.
+
+- *Which parts:* pitches alone never decide, because a bass line uses the same numbers. A part is
+  drums when its instrument id starts with `drum` (not timpani and the like), when its strings are all tuned
+  to the same pitch (only Guitar Pro's drum tracks are), or when its frets hold drum numbers (fret 38). A
+  name like *Drums* counts only together with a kick, a snare and cymbals. Such a part without any
+  of these traces is left alone.
+- *Wrong pitches:* some imports added the string's own pitch to the notes on the lowest string (a snare
+  at 78 or 102); that is taken off again. Pitch 0, or any other number below 27, is a cymbal whose number
+  was lost: its fret says which one, or else it is read as a crash (a second one in the same chord as
+  a splash). This is also repaired on a percussion staff.
+- *Looks:* the kit is drawn as MuseScore's own Guitar Pro import draws it. Claps, shakers and other
+  hand percussion get noteheads of their own, because here they can share a staff with the snare.
 
 **Drum key.** Every drum part (imports and the band's own scores, and the full score of a
 drums-only score such as the drummer's own tab) gets a key: a one-measure score
