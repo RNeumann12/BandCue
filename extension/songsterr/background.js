@@ -44,6 +44,9 @@ let lastTransportSequenceId = 0;
 // during a Play's count-in must keep that Play from being sent at all.
 let pendingTransportDispatch;
 let lastTransportAction;
+// The tabs the last Play went to. The host can select another song while they
+// play, and the Stop that follows names that song -- but has to reach these.
+let lastPlayTabIds = new Set();
 let tabStatusTimer;
 let tabStatusInFlight = false;
 let tabStatusPending = false;
@@ -572,11 +575,7 @@ async function connect() {
 
     if (message.type === "roomState") {
       currentRoomSong = message.currentSong?.song;
-      const tempoKey = `${currentRoomSong?.id || ""}:${sanitizeTempoPercent(currentRoomSong?.tempoPercent)}`;
-      if (tempoKey !== lastTempoSongKey) {
-        lastTempoSongKey = tempoKey;
-        void applyTempoForSong(currentRoomSong);
-      }
+      followRoomTempo(message.transport);
       reconcileTransportFromRoomState(message);
       return;
     }
@@ -701,6 +700,13 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
 function handleTransportCommand(message) {
   lastTransportSequenceId = message.sequenceId;
   lastTransportAction = message.action;
+  if (message.action === "play" && message.currentSong?.song && !appliesToSongsterr(message.currentSong.song)) {
+    // The band plays this one from another app. The room tells every device
+    // about every Play, so whatever tab is open here must stay silent.
+    clearTimeout(pendingTransportDispatch);
+    pendingTransportDispatch = undefined;
+    return;
+  }
   const manualOffsetMs = message.manualOffsetMs || 0;
   // The room-time downbeat converted to this machine's clock. The content
   // script does the final wait against this instant. Only a Stop can get here
@@ -818,6 +824,9 @@ function describeTiming(timing) {
   return notes.join("; ");
 }
 
+// How often a Play looks again for a tab that has not reached the song yet.
+const TAB_ARRIVAL_POLL_MS = 50;
+
 // Minimum lead time left on a reconciled play for it to still start together;
 // with less than this there is no room for the tab/IPC/prep pipeline, and
 // starting late would be worse than not starting.
@@ -925,26 +934,36 @@ async function sendTransportToSongsterr(
   // reloads the page on the downbeat (Songsterr's SPA rewrites the path with a
   // track suffix, so an exact-URL match can miss even when the tab is already
   // on the song) and throws the band out of sync.
-  let tabs = await findSongsterrTabs(currentSong);
-  if (!tabs.length && dueLocalAt) {
-    // A tab opened at count-in start may still be loading at lead time; give it
-    // until the downbeat itself before declaring failure.
-    const remainingMs = dueLocalAt - Date.now();
-    if (remainingMs > 50) {
-      await new Promise((resolve) => setTimeout(resolve, remainingMs));
-      tabs = await findSongsterrTabs(currentSong);
+  let tabs = await findTransportTabs(action, currentSong);
+  // A tab opened or switched at count-in start may still be on its way to the
+  // song at lead time; give it until the downbeat itself before declaring
+  // failure, and hand the command over as soon as it gets there.
+  while (!tabs.length && dueLocalAt - Date.now() > 0) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(TAB_ARRIVAL_POLL_MS, dueLocalAt - Date.now())));
+    if (sequenceId !== lastTransportSequenceId) {
+      // Overruled while waiting: a Stop must not be followed by this Play.
+      return;
     }
+    tabs = await findTransportTabs(action, currentSong);
   }
   if (!tabs.length) {
+    const otherSongOpen = (await findSongsterrTabs()).length > 0;
     reportCommandStatus({
       action,
       sequenceId,
       status: "failed",
-      ready: false,
-      detail: "No Songsterr tab was available when the command ran",
+      ready: otherSongOpen && lastStatus.ready,
+      detail: otherSongOpen
+        ? `Songsterr is open on another song, so nothing was started here.${suppressAutoOpen
+          ? " Auto-open is off on this machine."
+          : " Open the current song and try again."}`
+        : "No Songsterr tab was available when the command ran",
       at: Date.now()
     });
     return;
+  }
+  if (action === "play") {
+    lastPlayTabIds = new Set(tabs.map((tab) => tab.id));
   }
 
   // Dispatch to every tab in parallel: each content script blocks until the
@@ -1196,6 +1215,25 @@ function sanitizeTempoPercent(value) {
   const number = Number(value);
   if (!Number.isFinite(number)) return 100;
   return Math.max(15, Math.min(175, Math.round(number)));
+}
+
+/**
+ * Sets the current song's tempo once it is that song's turn. The host may line
+ * up the next song while the band still plays; its tempo waits for the running
+ * one to end, because it would change the speed everybody is hearing. Nothing is
+ * marked as done meanwhile, so the roomState that reports the end applies it.
+ */
+function followRoomTempo(transport) {
+  const tempoKey = `${currentRoomSong?.id || ""}:${sanitizeTempoPercent(currentRoomSong?.tempoPercent)}`;
+  if (tempoKey === lastTempoSongKey) {
+    return;
+  }
+  const active = transport?.status === "scheduled" || transport?.status === "running";
+  if (active && transport.song?.id !== currentRoomSong?.id) {
+    return;
+  }
+  lastTempoSongKey = tempoKey;
+  void applyTempoForSong(currentRoomSong);
 }
 
 async function applyTempoForSong(song, knownTabs) {
@@ -1529,6 +1567,34 @@ async function findSongsterrTabs(currentSong) {
   const matching = tabs.filter((tab) => tab.url && targetKeys.has(songKey(tab.url)));
 
   return matching.length ? matching : tabs;
+}
+
+/**
+ * The tabs a transport command is meant for. A Play only ever goes to a tab that
+ * is on the song: any other tab would play a different song into the band. A Stop
+ * goes wherever something may be playing, since stopping a silent tab does nothing.
+ */
+async function findTransportTabs(action, currentSong) {
+  if (action !== "play") {
+    const tabs = await findSongsterrTabs(currentSong);
+    const missing = lastPlayTabIds.size
+      ? (await findSongsterrTabs()).filter((tab) => lastPlayTabIds.has(tab.id) && !tabs.some(({ id }) => id === tab.id))
+      : [];
+    return [...missing, ...tabs];
+  }
+
+  const songIds = songsterrReferences(currentSong).map(songsterrSongId);
+  const tabs = await findSongsterrTabs(currentSong);
+  // Without a song id to compare (no current song, or an old-style address)
+  // there is no telling the tabs apart.
+  return songIds.length && songIds.every(Boolean)
+    ? tabs.filter((tab) => songIds.includes(songsterrSongId(tab.url)))
+    : tabs;
+}
+
+// Mirror of appliesToSongsterr() in src/shared/song-sources.ts.
+function appliesToSongsterr(song) {
+  return song?.sourceType === "songsterr" || songsterrReferences(song).length > 0;
 }
 
 // Resolve the Songsterr URL for a song, mirroring src/shared/song-sources.ts:

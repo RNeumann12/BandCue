@@ -110,6 +110,12 @@ matching `durationMs` to the current song.
 }
 ```
 
+`playback` must be something the adapter **sees**, not something it assumes from a command it sent.
+`playing` holds the room open past the song's length, and `stopped` from every player that was
+`playing` ends the song. An adapter that cannot tell when its player stops sends `unknown` (or leaves
+the field out); the song's length then ends the run. Only adapters whose app the running song uses
+count, and one that answered this run's Play with `failed` does not.
+
 A MuseScore helper also sends **`scores`**: one entry per MuseScore song of the setlist that it
 matched to a local score, `{ songId, relativePath, status, scoreId?, detail? }` with `status` one of
 `queued`, `exporting`, `ready` (then `scoreId` names the uploaded files) or `failed`. Like
@@ -244,6 +250,11 @@ client converts it to local time and applies its own `manualOffsetMs`. `resetBef
 `true` for play, asking adapters to seek to the top first. `currentSong` carries the song context
 so adapters can open the right tab/score.
 
+Every client gets every command. An adapter **ignores a play** whose `currentSong` does not use its
+app, and starts nothing when its player shows a different song. A **stop** is always carried out,
+whatever song it names: the host may have selected the next song while the last one was playing. A
+newer command calls off a play that is still in its count-in.
+
 ```jsonc
 {
   "type": "transportCommand",
@@ -267,6 +278,10 @@ Asks adapters to open the current song without changing transport.
 ### `roomState` *(broadcast)*
 The full authoritative state, sent on every change (clock-only changes are debounced ~400 ms).
 See [Architecture.md → Room State](Architecture.md#room-state) for the field meanings.
+
+`currentSong` is the *selected* song and can change while another one plays. `transport.song`
+(`{ id, startMeasure?, tempoPercent? }`, while `scheduled` or `running`) is the one that was started:
+its length ends the run, and players keep its tempo until the transport is `stopped`.
 
 ```jsonc
 {

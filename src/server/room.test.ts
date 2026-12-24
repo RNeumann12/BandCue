@@ -6,7 +6,7 @@ import {
   RoomController,
   type PersistedRoomState
 } from "./room.js";
-import type { SetlistSong } from "../shared/protocol.js";
+import type { AdapterStatus, SetlistSong, TransportState } from "../shared/protocol.js";
 
 describe("RoomController", () => {
   it("lets a client host only over a host-token connection", () => {
@@ -1412,6 +1412,180 @@ describe("RoomController", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("a song that is running keeps its own length and players", () => {
+    const songsterrSong = (id: string, durationMs?: number, extra: Partial<SetlistSong> = {}): SetlistSong => ({
+      id,
+      title: id,
+      sourceType: "songsterr",
+      source: `https://www.songsterr.com/a/wsa/${id}-tab-s${id.length}${id.charCodeAt(0)}`,
+      ...(durationMs ? { durationMs, durationSource: "manual" as const } : {}),
+      ...extra
+    });
+    const museScoreSong = (id: string, durationMs?: number): SetlistSong => ({
+      id, title: id, sourceType: "musescore", source: `${id}.mscz`,
+      ...(durationMs ? { durationMs, durationSource: "manual" as const } : {})
+    });
+
+    /** A room with a 100 ms count-in on fake timers; every helper uses the faked clock. */
+    async function withRun(
+      song: SetlistSong,
+      others: SetlistSong[],
+      devices: { name: string; app: "songsterr" | "musescore"; playback?: "stopped" }[],
+      body: (run: {
+        room: RoomController;
+        select: (next: SetlistSong) => void;
+        setlist: (songs: SetlistSong[]) => void;
+        report: (name: string, status: Partial<AdapterStatus>) => void;
+        leave: (name: string) => void;
+        after: (ms: number) => Promise<TransportState>;
+      }) => Promise<void>
+    ): Promise<void> {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(1000);
+        const room = new RoomController("ABC123", "http://room", "http://host", 100);
+        const host = room.addClient(undefined, {
+          type: "clientHello", deviceName: "Host", role: "host", capabilities: []
+        }, 1000);
+        const ids = new Map(devices.map((device) => [device.name, room.addClient(fakeSocket([]), {
+          type: "clientHello", deviceName: device.name, role: "desktop-adapter",
+          capabilities: [{ app: device.app, canPlay: true, canStop: true, canSetTempo: true }]
+        }, 1000).id]));
+        const appOf = new Map(devices.map((device) => [device.name, device.app]));
+        const report = (name: string, status: Partial<AdapterStatus>) => room.handleMessage(ids.get(name)!, {
+          type: "adapterStatus", app: appOf.get(name)!, ready: true, ...status
+        }, Date.now());
+        const setlist = (songs: SetlistSong[]) => room.handleMessage(host.id, {
+          type: "setlistUpdate", songs, updatedAt: Date.now()
+        }, Date.now());
+        const select = (next: SetlistSong) => room.handleMessage(host.id, {
+          type: "currentSongUpdate", song: next, index: 1, total: 1 + others.length, updatedAt: Date.now()
+        }, Date.now());
+        const after = async (ms: number) => {
+          await vi.advanceTimersByTimeAsync(ms);
+          return room.getState(Date.now()).transport;
+        };
+
+        setlist([song, ...others]);
+        select(song);
+        for (const device of devices) {
+          report(device.name, {
+            playback: device.playback,
+            tempo: { requestedPercent: song.tempoPercent ?? 100, appliedPercent: song.tempoPercent ?? 100, state: "applied" }
+          });
+        }
+        room.handleMessage(host.id, { type: "transportRequest", action: "play", requestedAt: Date.now(), arm: true }, Date.now());
+        expect((await after(100)).status).toBe("running");
+        await body({ room, select, setlist, report, leave: (name) => room.removeClient(ids.get(name)!), after });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    it("does not end it when the host selects a shorter song, and ends it on its own length", async () => {
+      const next = songsterrSong("next", 1_000);
+      await withRun(songsterrSong("running", 60_000), [next], [], async ({ select, after }) => {
+        await after(5_000);
+        select(next);
+        expect((await after(1_000)).status).toBe("running");
+        expect((await after(53_900)).status).toBe("running");
+        expect(await after(200)).toMatchObject({ status: "stopped", stopReason: "auto-duration" });
+      });
+    });
+
+    it("does not end it from a song without a length, or with the next song's tempo", async () => {
+      const next = songsterrSong("next", undefined, { tempoPercent: 50 });
+      await withRun(songsterrSong("running", 10_000, { tempoPercent: 80 }), [next], [], async ({ select, after }) => {
+        select(next);
+        // 10 s at 80% is 12.5 s.
+        expect((await after(12_400)).status).toBe("running");
+        expect((await after(200)).status).toBe("stopped");
+      });
+    });
+
+    it("still ends it on time when it is removed from the setlist while it plays", async () => {
+      const next = songsterrSong("next", 1_000);
+      await withRun(songsterrSong("running", 10_000), [next], [], async ({ setlist, after }) => {
+        setlist([next]);
+        expect((await after(9_900)).status).toBe("running");
+        expect((await after(200)).status).toBe("stopped");
+      });
+    });
+
+    it("follows a corrected length of the running song, also while another one is selected", async () => {
+      const running = songsterrSong("running", 60_000);
+      const next = songsterrSong("next", 1_000);
+      await withRun(running, [next], [], async ({ select, setlist, after }) => {
+        select(next);
+        setlist([{ ...running, durationMs: 5_000 }, next]);
+        expect((await after(4_900)).status).toBe("running");
+        expect((await after(200)).status).toBe("stopped");
+      });
+    });
+
+    it("ends a MuseScore song when MuseScore stops, whatever a Songsterr browser in the room says", async () => {
+      await withRun(museScoreSong("score"), [], [
+        { name: "MuseScore", app: "musescore", playback: "stopped" },
+        { name: "Browser", app: "songsterr" }
+      ], async ({ report, after }) => {
+        report("MuseScore", { playback: "playing" });
+        await after(5_000);
+        report("MuseScore", { playback: "stopped" });
+        expect(await after(800)).toMatchObject({ status: "stopped", stopReason: "auto-playback-ended" });
+      });
+    });
+
+    it("ends a song both apps play when the one that can see playback stops", async () => {
+      const both = { ...songsterrSong("both"), museScoreSource: "both.mscz" };
+      await withRun(both, [], [
+        { name: "MuseScore", app: "musescore", playback: "stopped" },
+        { name: "Browser", app: "songsterr" }
+      ], async ({ report, after }) => {
+        report("MuseScore", { playback: "playing" });
+        await after(5_000);
+        report("MuseScore", { playback: "stopped" });
+        expect((await after(800)).status).toBe("stopped");
+      });
+    });
+
+    it("lets the length end a song whose player cannot see when it ends", async () => {
+      await withRun(museScoreSong("score", 10_000), [], [
+        { name: "MuseScore", app: "musescore", playback: "stopped" }
+      ], async ({ report, after }) => {
+        report("MuseScore", { playback: "unknown" });
+        expect(await after(10_100)).toMatchObject({ status: "stopped", stopReason: "auto-duration" });
+      });
+    });
+
+    it("is not held open by a player of an app the song does not use", async () => {
+      await withRun(songsterrSong("running", 10_000), [], [
+        { name: "MuseScore", app: "musescore", playback: "stopped" }
+      ], async ({ report, after }) => {
+        report("MuseScore", { playback: "playing" });
+        expect((await after(10_100)).status).toBe("stopped");
+      });
+    });
+
+    it("does not count a failed start, or a player that dropped off, as the end of the song", async () => {
+      await withRun(museScoreSong("score"), [], [
+        { name: "Laptop A", app: "musescore", playback: "stopped" },
+        { name: "Laptop B", app: "musescore", playback: "stopped" }
+      ], async ({ room, report, leave, after }) => {
+        const sequenceId = room.getState(Date.now()).transport.sequenceId;
+        report("Laptop A", { playback: "playing" });
+        report("Laptop B", { playback: "playing" });
+        report("Laptop B", {
+          playback: "stopped",
+          lastCommand: { action: "play", sequenceId, status: "failed", at: Date.now(), detail: "did not start" }
+        });
+        expect((await after(2_000)).status).toBe("running");
+        leave("Laptop A");
+        report("Laptop B", { playback: "stopped" });
+        expect((await after(2_000)).status).toBe("running");
+      });
+    });
   });
 
   it("auto-stops the room when observed playback clients all report stopped", async () => {

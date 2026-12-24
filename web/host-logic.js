@@ -796,6 +796,24 @@ export function shouldAdvanceSetlistOnStop(state, previousTransportStatus) {
     state.transport.stopReason === "auto-playback-ended";
 }
 
+/**
+ * What auto-load does when a song has ended by itself. The host may have picked
+ * another song while it was playing; that one is next then, not the one after it.
+ *
+ * @param {Array<{ id?: string }>} setlist
+ * @param {number} currentIndex the selected song
+ * @param {string | undefined} endedSongId the song that was playing, when the room said
+ * @returns {"advance" | "load-current" | "hold" | "finished"} `hold`: the song
+ * that ended has left the setlist, so there is no telling what comes after it.
+ */
+export function afterSongEnded(setlist, currentIndex, endedSongId) {
+  const selected = setlist[currentIndex];
+  if (selected && endedSongId !== undefined && selected.id !== endedSongId) {
+    return setlist.some((song) => song.id === endedSongId) ? "load-current" : "hold";
+  }
+  return currentIndex >= setlist.length - 1 ? "finished" : "advance";
+}
+
 // --- Host hotkeys ---------------------------------------------------------
 
 export const DEFAULT_HOST_HOTKEYS = Object.freeze([

@@ -43,6 +43,7 @@ import {
 import { ScoreImportConverter, convertGuitarPro, type WantedImport } from "./songsterr-score-import.js";
 import { appliesToMuseScore, museScoreReference } from "../shared/song-sources.js";
 import { sanitizeStartMeasure } from "../shared/transport.js";
+import { PlaybackKnowledge, PlayGate, mayPrepareSong, songForPlugin } from "./musescore-run.js";
 import {
   gotoMeasureLeadMs as gotoMeasureLeadMsWithConfig,
   keysForAction as keysForActionWithConfig,
@@ -92,7 +93,7 @@ import type {
   RoomState,
   TransportAction,
   TransportCommand,
-  TransportStatus
+  TransportState
 } from "../shared/protocol.js";
 import { decideTransportReconciliation } from "../shared/transport-reconcile.js";
 
@@ -363,12 +364,13 @@ let lastTransportSequenceId = 0;
 let lastTransportAction: TransportAction | undefined;
 let lastServerContactAt = 0;
 let heartbeatTimer: NodeJS.Timeout | undefined;
-let inferredPlayback: AdapterPlaybackState = "unknown";
+const playback = new PlaybackKnowledge();
+// The Play whose count-in is running, if any. Every newer command calls it off.
+const playGate = new PlayGate();
 let lastMuseScoreStatus: MuseScoreStatus | undefined;
 let currentSong: SetlistSong | undefined;
 let currentSongUpdatedAt: number | undefined;
 let bridgeStatus: Partial<MuseScoreStatus> & {
-  playback?: AdapterPlaybackState;
   /** The plugin's word on whether MuseScore would start playback now (sounds loaded). */
   playReady?: boolean;
 } = {};
@@ -424,13 +426,19 @@ let bridgeSocketServer: WebSocketServer | undefined;
 // Attached MuseScore plugins. Only the primary one takes commands: MuseScore
 // runs a fresh copy of the plugin every time it is started from the menu or the
 // shortcut, and two copies would both start playback. Later copies are retired
-// the moment they connect.
+// as soon as they speak (see admitBridgeSocket).
 const bridgeSockets = new Set<WebSocket>();
 let primaryBridgeSocket: WebSocket | undefined;
 interface BridgeSocketInfo {
   lastMessageAt: number;
+  /** Names the running plugin, so its reconnect is not taken for a second copy. */
+  instanceId?: string;
+  /** Told to stand down; it is not asked twice. */
+  retired?: boolean;
   version?: string;
   canOpenScores?: boolean;
+  /** Whether the plugin says so when a song it started comes to its end (since 2.1). */
+  tracksPlayback?: boolean;
 }
 const bridgeSocketInfo = new WeakMap<WebSocket, BridgeSocketInfo>();
 let bridgePingTimer: NodeJS.Timeout | undefined;
@@ -470,8 +478,12 @@ let triggerResolvedAt: number | undefined;
 let warmPathDegraded = false;
 let lastArmed = false;
 // The room's own view of the transport, so bridge preparation can tell "nothing
-// is playing" from "a song is running" -- see prepareBridgeStartMeasure.
-let lastTransportStatus: TransportStatus = "stopped";
+// is playing" from "a song is running" -- see prepareBridgeStartMeasure. Unknown
+// until the first roomState: a helper restarted mid-song must not assume silence.
+let lastTransport: TransportState | undefined;
+// The selected song has changed, and the plugin has not been told yet because
+// another song is still running -- see mayPrepareSong.
+let songPendingForPlugin = false;
 let globalHotkeyListener: GlobalHotkeyListener | undefined;
 const registeredGlobalHotkeys = new Set<ExternalHotkeyAction>();
 const trigger = new MuseScoreTrigger(
@@ -631,7 +643,7 @@ async function connect(): Promise<void> {
       // window up now, so the count-in does not pay for the process scan. This
       // deliberately stops short of activating it: the cue is a keystroke, and
       // taking the foreground here would take the cue away from the host page.
-      lastTransportStatus = message.transport?.status ?? lastTransportStatus;
+      lastTransport = message.transport ?? lastTransport;
       const armed = Boolean(message.safety?.armed);
       if (armed && !lastArmed) {
         void resolveTriggerTarget();
@@ -644,12 +656,18 @@ async function connect(): Promise<void> {
       if (songChanged) {
         // A different score means a different window to aim at.
         triggerResolvedAt = undefined;
+        songPendingForPlugin = true;
+      }
+      if (songPendingForPlugin && mayPrepareSong(lastTransport, currentSong?.id)) {
+        songPendingForPlugin = false;
         broadcastBridgeSocket({
           type: "song",
           startMeasure: startMeasureForSong(currentSong),
           currentSong
         });
         prepareBridgeStartMeasure("the song changed");
+      }
+      if (songChanged) {
         void reportMuseScoreStatus();
       }
       reconcileTransportFromRoomState(message);
@@ -710,6 +728,20 @@ function roomOffsetMs(): number {
 function handleTransportCommand(message: TransportCommand): void {
   lastTransportSequenceId = message.sequenceId;
   lastTransportAction = message.action;
+  // Whatever this command is, a Play still counting in is no longer wanted --
+  // neither here nor at a bridge helper that polls for commands.
+  playGate.cancel();
+  for (const command of bridgeCommands.values()) {
+    if (command.action === "play" && (command.status === "queued" || command.status === "claimed")) {
+      command.status = "expired";
+    }
+  }
+  if (message.action === "play" && message.currentSong?.song && !appliesToMuseScore(message.currentSong.song)) {
+    // The band plays this one from another app. The room tells every device
+    // about every Play, so whatever score is open here must stay silent.
+    console.log(`Not starting MuseScore: "${message.currentSong.song.title}" does not use it.`);
+    return;
+  }
   currentSong = message.currentSong?.song;
   currentSongUpdatedAt = message.currentSong?.updatedAt;
   const manualOffsetMs = message.manualOffsetMs ?? 0;
@@ -750,14 +782,21 @@ function handleTransportCommand(message: TransportCommand): void {
     // session (adjustDispatchLeadForSetupMargin).
     ? Math.min(museScoreDispatchLeadMs() + gotoMeasureLeadMs(currentSong), delayMs)
     : 0;
-  setTimeout(() => {
+  const run = (signal?: AbortSignal) => {
     void triggerMuseScoreTransport(
       message.action,
       message.sequenceId,
       dueLocalAt,
-      Boolean(message.resetBeforePlay)
+      Boolean(message.resetBeforePlay),
+      signal
     );
-  }, Math.max(0, delayMs - dispatchLeadMs));
+  };
+  if (message.action === "play") {
+    playGate.schedule(delayMs - dispatchLeadMs, run);
+  } else {
+    // A Stop is never called off: a Play that follows it must find MuseScore quiet.
+    setTimeout(run, Math.max(0, delayMs));
+  }
 }
 
 /**
@@ -1049,8 +1088,8 @@ async function reportMuseScoreStatus(): Promise<void> {
       app: "musescore",
       ready,
       title: status.title,
-      playback: ready ? inferredPlayback : "unknown",
-      playbackDetail: playbackDetail(),
+      playback: ready ? playback.reported(hasActiveBridge()) : "unknown",
+      playbackDetail: playback.detail(hasActiveBridge()),
       ...(includeCatalog
         ? {
           catalog: {
@@ -1129,7 +1168,7 @@ function bridgeNotice(): string | undefined {
   const primary = primaryBridgeSocket ? bridgeSocketInfo.get(primaryBridgeSocket) : undefined;
   if (primary) {
     if (BUNDLED_PLUGIN_VERSION && primary.version !== BUNDLED_PLUGIN_VERSION) {
-      return `MuseScore is running BandCue Bridge ${primary.version ?? "1.x"}; restart MuseScore to load ${BUNDLED_PLUGIN_VERSION}, which changes songs without restarting MuseScore`;
+      return `MuseScore is running BandCue Bridge ${primary.version ?? "1.x"}; restart MuseScore to load ${BUNDLED_PLUGIN_VERSION}, which changes songs in the same window and notices when a song ends`;
     }
     return undefined;
   }
@@ -1200,7 +1239,11 @@ async function triggerMuseScoreTransport(
   action: TransportAction,
   sequenceId: number,
   dueLocalAt = Date.now(),
-  resetBeforePlay = false
+  resetBeforePlay = false,
+  // Aborted once a newer command has overruled this Play (see PlayGate). Every
+  // wait below can outlast the count-in, so it is looked at after each of them.
+  // The newer command reports for itself; an overruled Play says nothing.
+  signal?: AbortSignal
 ): Promise<void> {
   const queuedBridgeCommand = bridgeCommands.get(sequenceId);
   // A command with no count-in (Stop) gets here before an attached plugin's
@@ -1208,7 +1251,7 @@ async function triggerMuseScoreTransport(
   // would run instead of the plugin, by a race the plugin usually lost.
   if (queuedBridgeCommand?.status === "queued" && primaryBridgeSocket) {
     const claimDeadline = Date.now() + BRIDGE_CLAIM_GRACE_MS;
-    while (queuedBridgeCommand.status === "queued" && Date.now() < claimDeadline) {
+    while (queuedBridgeCommand.status === "queued" && Date.now() < claimDeadline && !signal?.aborted) {
       await sleep(5);
     }
   }
@@ -1216,10 +1259,13 @@ async function triggerMuseScoreTransport(
   // report its result. An unclaimed command has already had the whole count-in
   // to be noticed, so waiting another 900 ms here only makes fallback late.
   const bridgeResult = queuedBridgeCommand?.status === "claimed"
-    ? await waitForBridgeResult(sequenceId, args.bridgeFallbackMs)
+    ? await waitForBridgeResult(sequenceId, args.bridgeFallbackMs, signal)
     : queuedBridgeCommand?.status === "succeeded" || queuedBridgeCommand?.status === "failed"
       ? queuedBridgeCommand
       : undefined;
+  if (signal?.aborted) {
+    return;
+  }
 
   if (bridgeResult?.status === "succeeded") {
     applyBridgeCommandResult(action, sequenceId, bridgeResult);
@@ -1247,7 +1293,10 @@ async function triggerMuseScoreTransport(
       controlPath: "musescore-bridge",
       at: Date.now()
     });
-    const lateResult = await waitForBridgeResult(sequenceId, BRIDGE_LATE_RESULT_MS);
+    const lateResult = await waitForBridgeResult(sequenceId, BRIDGE_LATE_RESULT_MS, signal);
+    if (signal?.aborted) {
+      return;
+    }
     if (lateResult?.status === "succeeded") {
       applyBridgeCommandResult(action, sequenceId, lateResult);
       return;
@@ -1312,7 +1361,10 @@ async function triggerMuseScoreTransport(
   // send the reset, and wait out the remaining count-in. It reports failure
   // rather than throwing, so anything unexpected drops straight through to the
   // shell-per-command path below.
-  if (await triggerTransportWithWarmProcess(action, sequenceId, dueLocalAt, keys, resetBeforePlay, startMeasure)) {
+  if (await triggerTransportWithWarmProcess(action, sequenceId, dueLocalAt, keys, resetBeforePlay, startMeasure, signal)) {
+    return;
+  }
+  if (signal?.aborted) {
     return;
   }
 
@@ -1389,7 +1441,10 @@ $firedAtLocal = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 } | ConvertTo-Json -Compress
 `;
 
-  const result = await runPowerShell(script);
+  const result = await runPowerShell(script, signal);
+  if (signal?.aborted) {
+    return;
+  }
   if (result.code !== 0) {
     const detail = museScoreCommandFailureDetail(result);
     console.warn(`MuseScore ${action} failed: ${detail}`);
@@ -1410,8 +1465,7 @@ $firedAtLocal = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
       firedAtLocal?: number;
       setupCompletedLocal?: number;
     }>(result.stdout);
-    inferredPlayback = action === "play" ? "playing" : "stopped";
-    bridgeStatus.playback = inferredPlayback;
+    playback.set(action === "play" ? "playing" : "stopped", false);
     if (commandResult?.windowTitle) {
       lastMuseScoreStatus = {
         ready: true,
@@ -1612,7 +1666,8 @@ async function triggerTransportWithWarmProcess(
   dueLocalAt: number,
   keys: MuseScoreKeyStroke[],
   resetBeforePlay: boolean,
-  startMeasure: number | undefined
+  startMeasure: number | undefined,
+  signal: AbortSignal | undefined
 ): Promise<boolean> {
   if (!trigger.start()) {
     return false;
@@ -1644,7 +1699,10 @@ async function triggerTransportWithWarmProcess(
   }
 
   const handedOverAt = Date.now();
-  const fired = await trigger.fire(pressed.slice(0, -1), pressed.at(-1) ?? "", dueLocalAt, undefined, allowPost);
+  const fired = await trigger.fire(pressed.slice(0, -1), pressed.at(-1) ?? "", dueLocalAt, undefined, allowPost, signal);
+  if (signal?.aborted) {
+    return false;
+  }
   if (!fired.ok || !Number.isFinite(fired.firedAtLocal)) {
     // A measure jump has to be typed, and Windows only lets a background process
     // take the foreground under conditions an adapter cannot count on. Rather
@@ -1654,7 +1712,7 @@ async function triggerTransportWithWarmProcess(
     // that this device is playing a different part of the song.
     return startMeasure === undefined
       ? false
-      : playFromTopAfterFailedJump(action, sequenceId, dueLocalAt, resetBeforePlay, startMeasure);
+      : playFromTopAfterFailedJump(action, sequenceId, dueLocalAt, resetBeforePlay, startMeasure, signal);
   }
 
   if (warmPathDegraded) {
@@ -1672,13 +1730,14 @@ async function playFromTopAfterFailedJump(
   sequenceId: number,
   dueLocalAt: number,
   resetBeforePlay: boolean,
-  startMeasure: number
+  startMeasure: number,
+  signal: AbortSignal | undefined
 ): Promise<boolean> {
   const plainKeys = keysForAction(action, resetBeforePlay);
   const pressed = plainKeys.map((stroke) => stroke.key);
   const handedOverAt = Date.now();
-  const fired = await trigger.fire(pressed.slice(0, -1), pressed.at(-1) ?? "", dueLocalAt);
-  if (!fired.ok || !Number.isFinite(fired.firedAtLocal)) {
+  const fired = await trigger.fire(pressed.slice(0, -1), pressed.at(-1) ?? "", dueLocalAt, undefined, true, signal);
+  if (signal?.aborted || !fired.ok || !Number.isFinite(fired.firedAtLocal)) {
     return false;
   }
 
@@ -1706,7 +1765,7 @@ function applyWarmTriggerSuccess(
   lateDetail: string | undefined,
   startMeasure: number | undefined
 ): void {
-  inferredPlayback = action === "play" ? "playing" : "stopped";
+  playback.set(action === "play" ? "playing" : "stopped", false);
   lastMuseScoreStatus = {
     ready: true,
     title: result.windowTitle,
@@ -1914,7 +1973,7 @@ async function openScoreThroughBridge(sequenceId: number, absolutePath: string, 
       windowTitle: command.title,
       detail: command.detail
     };
-    inferredPlayback = "stopped";
+    playback.set("stopped", true);
   }
   const detail = command.detail
     ?? (succeeded
@@ -2105,13 +2164,7 @@ function applyBridgeCommandResult(
   sequenceId: number,
   command: BridgeCommand
 ): void {
-  if (command.playback) {
-    inferredPlayback = command.playback;
-    bridgeStatus.playback = command.playback;
-  } else {
-    inferredPlayback = action === "play" ? "playing" : "stopped";
-    bridgeStatus.playback = inferredPlayback;
-  }
+  playback.set(command.playback ?? (action === "play" ? "playing" : "stopped"), pluginWatchesPlayback());
 
   bridgeStatus = {
     ...bridgeStatus,
@@ -2187,8 +2240,8 @@ function reportCommandStatus(command: {
     ready: command.ready,
     state,
     title: lastMuseScoreStatus?.title,
-    playback: inferredPlayback,
-    playbackDetail: playbackDetail(),
+    playback: playback.reported(hasActiveBridge()),
+    playbackDetail: playback.detail(hasActiveBridge()),
     detail: command.detail,
     lastCommand: {
       action: command.action,
@@ -2270,18 +2323,6 @@ function museScoreCommandFailureDetail(result: {
   return "MuseScore command failed without additional output";
 }
 
-function playbackDetail(): string {
-  if (bridgeStatus.playback) {
-    return "Playback state was reported through the local MuseScore bridge";
-  }
-
-  if (inferredPlayback === "unknown") {
-    return "Playback state is unknown until this helper successfully sends a play or stop command";
-  }
-
-  return `Playback is inferred ${inferredPlayback} from the last successful BandCue command`;
-}
-
 function scoreMismatchDetail(status: MuseScoreStatus | undefined): string | undefined {
   if (!status?.ready || !appliesToMuseScore(currentSong)) {
     return undefined;
@@ -2317,7 +2358,10 @@ function startBridge(port: number): void {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({
         ok: true,
-        status: bridgeStatus,
+        // Left empty while no bridge has reported: that is how "is it attached?" is checked.
+        status: bridgeStatus.ready === undefined
+          ? bridgeStatus
+          : { ...bridgeStatus, playback: playback.reported(hasActiveBridge()) },
         currentSong,
         bridge: {
           fallbackMs: args.bridgeFallbackMs,
@@ -2367,7 +2411,8 @@ function startBridge(port: number): void {
 
     if (req.method === "POST" && url.pathname === "/status") {
       readJsonBody(req, res, (update) => {
-        applyBridgeStatus(update);
+        // An external helper reports what it sees, again and again.
+        applyBridgeStatus(update, true);
         res.writeHead(204);
         res.end();
       });
@@ -2466,43 +2511,11 @@ function attachBridgeSocket(server: HttpServer): void {
     bridgeSocketInfo.set(socket, { lastMessageAt: Date.now() });
     startBridgePings();
 
-    if (primaryBridgeSocket && primaryBridgeSocket.readyState === WebSocket.OPEN) {
-      // A second copy of the plugin: someone ran it again from the menu, or the
-      // shortcut fired twice. The first one keeps the job -- it may be halfway
-      // through a song change -- and this one stands down for good.
-      console.log("A second BandCue Bridge connected; retiring it so only one plugin takes commands.");
-      sendBridgeSocket(socket, { type: "retire", reason: "another BandCue Bridge is already attached" });
-      socket.on("close", () => {
-        bridgeSockets.delete(socket);
-      });
-      socket.on("error", () => bridgeSockets.delete(socket));
-      return;
-    }
-
-    primaryBridgeSocket = socket;
-    bridgeLastSeenAt = Date.now();
-    bridgeLaunchNotice = undefined;
-    console.log("MuseScore bridge plugin connected.");
-    void reportMuseScoreStatus();
-
-    sendBridgeSocket(socket, {
-      type: "hello",
-      fallbackMs: args.bridgeFallbackMs,
-      startMeasure: startMeasureForSong(currentSong),
-      currentSong
-    });
-    // A plugin that just attached has its cursor wherever MuseScore left it.
-    prepareBridgeStartMeasure("the bridge connected");
-
     socket.on("message", (raw) => {
       const info = bridgeSocketInfo.get(socket);
       if (info) {
         info.lastMessageAt = Date.now();
       }
-      if (socket !== primaryBridgeSocket) {
-        return;
-      }
-      bridgeLastSeenAt = Date.now();
       let message: Record<string, unknown> | undefined;
       try {
         message = JSON.parse(raw.toString()) as Record<string, unknown>;
@@ -2512,9 +2525,17 @@ function attachBridgeSocket(server: HttpServer): void {
       if (!message || typeof message.type !== "string") {
         return;
       }
+      if (info && typeof message.instanceId === "string") {
+        info.instanceId = message.instanceId;
+      }
+      if (socket !== primaryBridgeSocket && !admitBridgeSocket(socket)) {
+        return;
+      }
+      bridgeLastSeenAt = Date.now();
       if (message.type === "status" && info) {
         info.version = typeof message.version === "string" ? message.version : info.version;
         info.canOpenScores = message.canOpenScores === true;
+        info.tracksPlayback = message.tracksPlayback === true;
       }
       handleBridgeSocketMessage(message);
     });
@@ -2535,6 +2556,57 @@ function attachBridgeSocket(server: HttpServer): void {
     socket.on("close", detach);
     socket.on("error", detach);
   });
+}
+
+/**
+ * Decides, at its first word, whether a connection is the plugin that takes
+ * commands. Not when it connects: a plugin waiting for a restarted helper can
+ * have two attempts under way, and the one it has given up on may get through
+ * first. That one never says anything. Picking it left the helper talking to
+ * nobody, and got the live connection retired -- the plugin was gone until
+ * MuseScore was restarted.
+ */
+function admitBridgeSocket(socket: WebSocket): boolean {
+  const info = bridgeSocketInfo.get(socket);
+  // A connection on its way out can still deliver a last message; letting it
+  // back in would close the one that replaced it.
+  if (info?.retired || socket.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  const previous = primaryBridgeSocket?.readyState === WebSocket.OPEN ? primaryBridgeSocket : undefined;
+  if (previous) {
+    const instanceId = bridgeSocketInfo.get(previous)?.instanceId;
+    if (instanceId === undefined || instanceId !== info?.instanceId) {
+      // A second copy of the plugin: someone ran it again from the menu, or the
+      // shortcut fired twice. The first one keeps the job -- it may be halfway
+      // through a song change -- and this one stands down for good.
+      if (info) {
+        info.retired = true;
+      }
+      console.log("A second BandCue Bridge connected; retiring it so only one plugin takes commands.");
+      sendBridgeSocket(socket, { type: "retire", reason: "another BandCue Bridge is already attached" });
+      return false;
+    }
+  }
+
+  primaryBridgeSocket = socket;
+  // The same plugin on a new connection: it no longer listens to the old one.
+  previous?.close();
+  bridgeLastSeenAt = Date.now();
+  bridgeLaunchNotice = undefined;
+  console.log(previous ? "MuseScore bridge plugin reconnected." : "MuseScore bridge plugin connected.");
+  void reportMuseScoreStatus();
+
+  const song = songForPlugin(lastTransport, currentSong, setlistSongs);
+  sendBridgeSocket(socket, {
+    type: "hello",
+    fallbackMs: args.bridgeFallbackMs,
+    startMeasure: startMeasureForSong(song),
+    currentSong: song
+  });
+  // A plugin that just attached has its cursor wherever MuseScore left it.
+  prepareBridgeStartMeasure("the bridge connected");
+  return true;
 }
 
 /**
@@ -2580,8 +2652,13 @@ function handleBridgeSocketMessage(message: Record<string, unknown>): void {
   }
 
   if (message.type === "status") {
-    applyBridgeStatus(message);
+    applyBridgeStatus(message, pluginWatchesPlayback());
   }
+}
+
+/** Whether the attached plugin notices when playback ends, not just when it starts. */
+function pluginWatchesPlayback(): boolean {
+  return Boolean(primaryBridgeSocket && bridgeSocketInfo.get(primaryBridgeSocket)?.tracksPlayback);
 }
 
 /**
@@ -2597,8 +2674,7 @@ function applyPlaybackCheck(sequenceId: number, message: Record<string, unknown>
   if (started) {
     return;
   }
-  inferredPlayback = "stopped";
-  bridgeStatus.playback = "stopped";
+  playback.set("stopped", true);
   reportCommandStatus({
     ready: true,
     action: "play",
@@ -2651,9 +2727,9 @@ function prepareBridgeStartMeasure(reason: string): void {
   // Never mid-run: moving the selection republishes the score view, and a band
   // reading from that screen should not have it jump back to bar 10 because the
   // host was lining up the next song. The plugin cannot make this call itself --
-  // it sees playback start but never sees a song end on its own -- so the
+  // it only follows playback it started, and may have been loaded since -- so the
   // adapter, which follows the room's transport state, makes it here.
-  if (lastTransportStatus !== "stopped") {
+  if (lastTransport?.status !== "stopped") {
     return;
   }
 
@@ -2705,7 +2781,8 @@ function handleBridgeClaim(
   writeJson(res, 200, { ok: true, command: bridgeCommands.get(sequenceId) });
 }
 
-function applyBridgeStatus(update: Record<string, unknown>): void {
+/** @param watched whether the sender also reports when playback ends. */
+function applyBridgeStatus(update: Record<string, unknown>, watched: boolean): void {
   bridgeLastSeenAt = Date.now();
   bridgeStatus = {
     ready: Boolean(update.ready ?? true),
@@ -2716,13 +2793,13 @@ function applyBridgeStatus(update: Record<string, unknown>): void {
       : typeof update.title === "string"
         ? update.title
         : bridgeStatus.windowTitle,
-    playback: parsePlayback(update.playback) ?? bridgeStatus.playback,
     tempo: parseBridgeTempo(update.tempo) ?? bridgeStatus.tempo,
     // Older plugins do not say; they are taken at their word that they are ready.
     playReady: typeof update.playReady === "boolean" ? update.playReady : undefined
   };
-  if (bridgeStatus.playback) {
-    inferredPlayback = bridgeStatus.playback;
+  const reported = parsePlayback(update.playback);
+  if (reported) {
+    playback.set(reported, watched);
   }
   void reportMuseScoreStatus();
 }
@@ -2818,8 +2895,7 @@ function applyBridgeResultBody(command: BridgeCommand, body: Record<string, unkn
       : undefined;
 
   if (command.playback) {
-    bridgeStatus.playback = command.playback;
-    inferredPlayback = command.playback;
+    playback.set(command.playback, pluginWatchesPlayback());
   }
 }
 
@@ -3050,7 +3126,7 @@ async function ensureBridgeRunning(reason: string, force = false, preferTitle?: 
     return;
   }
   const stale = [...staleMuseScoreProcesses].join(",");
-  if (!force && (openSongInFlight || lastArmed || lastTransportStatus !== "stopped" || Date.now() < nextBridgeLaunchAt)) {
+  if (!force && (openSongInFlight || lastArmed || lastTransport?.status !== "stopped" || Date.now() < nextBridgeLaunchAt)) {
     return;
   }
 
@@ -3228,7 +3304,7 @@ function syncScoreExports(): void {
  * MuseScore of our own while the warm-up is still looking for one. */
 function scoreExportQueuePaused(): boolean {
   return !args.scoreExport || (museScoreWarmUpStarted && !museScoreWarmUpSettled) || !myClientId || !ws ||
-    ws.readyState !== WebSocket.OPEN || openSongInFlight || lastArmed || lastTransportStatus !== "stopped";
+    ws.readyState !== WebSocket.OPEN || openSongInFlight || lastArmed || lastTransport?.status !== "stopped";
 }
 
 function songsterrImportCacheDir(): string {
@@ -3302,7 +3378,8 @@ async function publishScoreExport(exported: ExportedScore): Promise<void> {
 
 async function waitForBridgeResult(
   sequenceId: number,
-  fallbackMs: number
+  fallbackMs: number,
+  signal?: AbortSignal
 ): Promise<BridgeCommand | undefined> {
   const command = bridgeCommands.get(sequenceId);
   if (!command) {
@@ -3310,7 +3387,7 @@ async function waitForBridgeResult(
   }
 
   const deadline = Date.now() + Math.max(0, fallbackMs);
-  while (Date.now() <= deadline) {
+  while (Date.now() <= deadline && !signal?.aborted) {
     if (command.status === "succeeded" || command.status === "failed") {
       return command;
     }
@@ -3436,11 +3513,17 @@ function parsePowerShellJson<T>(stdout: string): T | undefined {
   }
 }
 
-function runPowerShell(script: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
+/** @param signal ends the shell early, before it sends the keys it is still waiting to send. */
+function runPowerShell(
+  script: string,
+  signal?: AbortSignal
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn("powershell.exe", ["-NoProfile", "-STA", "-Command", script], {
       windowsHide: true
     });
+    const cancel = () => child.kill();
+    signal?.addEventListener("abort", cancel, { once: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => {
@@ -3449,7 +3532,10 @@ function runPowerShell(script: string): Promise<{ code: number | null; stdout: s
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString();
     });
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("close", (code) => {
+      signal?.removeEventListener("abort", cancel);
+      resolve({ code, stdout, stderr });
+    });
   });
 }
 

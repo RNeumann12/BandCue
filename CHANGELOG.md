@@ -57,6 +57,26 @@
   an older BandCue then re-exported them, the band read the old look again (drums split into hands
   up / feet down, with rests in the kick voice). The room page now also marks such a laptop:
   *Old BandCue … Update BandCue on this computer.*
+- **Choosing the next song no longer disturbs the one that is playing.** The room timed the end of
+  a song from whichever song was selected, so lining up a short one ended the run at once. A song now
+  keeps its own length and tempo until it is over: MuseScore and Songsterr set the next song's tempo
+  only then, and auto-load loads the song you picked instead of the one after it.
+- **Play only starts players the song uses.** A Songsterr-only song also started whatever score was
+  open in MuseScore, and the other way round. Such a device now stays silent, and a Songsterr tab
+  that is on another song reports that instead of playing it. Stop still reaches everything.
+- **A MuseScore song ends by itself, so auto-load works with MuseScore.** The bridge plugin (now
+  2.1, restart MuseScore once to load it) notices when playback stops and tells the room. With
+  keyboard control nobody can see the end, so the song's length ends it. Songsterr browsers in the
+  room no longer hold a MuseScore song open, and a start that failed or a laptop that dropped off
+  the Wi-Fi no longer counts as the end of the song.
+- **Restarting the MuseScore helper no longer loses the plugin.** The helper could take a connection
+  the plugin had already given up on for the plugin, and send the real one away for good. MuseScore
+  then had to be restarted, in the middle of a song if need be. A helper restarted mid-song now also
+  leaves the song, its tempo and the cursor alone.
+- **Stop during the count-in stops MuseScore under keyboard control, too.** The Play that was
+  already on its way still went out on the old downbeat, and MuseScore started alone. It is now
+  called off however late the Stop comes. With the plugin attached, the same Stop no longer leaves a
+  false *accepted play but never confirmed it* behind.
 - **Play no longer needs a desktop adapter.** A room of only the host and companions (phones,
   tablets reading the score view) can now start a song: the room's clock, count-in and score cursor
   run without MuseScore or Songsterr attached. The coordinator always accepted such a Play; only

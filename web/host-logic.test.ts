@@ -46,6 +46,7 @@ import {
   sanitizeHelixBpm,
   setlistLoadDecision,
   shouldAdvanceSetlistOnStop,
+  afterSongEnded,
   normalizeAutoRunSettings,
   describeAutoRun,
   summarizeClock
@@ -796,6 +797,31 @@ describe("shouldAdvanceSetlistOnStop", () => {
     expect(shouldAdvanceSetlistOnStop({
       transport: { status: "stopped", stopReason: "auto-duration" }
     }, "scheduled")).toBe(false);
+  });
+});
+
+describe("afterSongEnded", () => {
+  const setlist = [{ id: "a" }, { id: "b" }, { id: "c" }];
+
+  it("moves on by one when the song that ended is still selected", () => {
+    expect(afterSongEnded(setlist, 0, "a")).toBe("advance");
+    expect(afterSongEnded(setlist, 2, "c")).toBe("finished");
+  });
+
+  it("loads the song the host picked while the last one was playing, without skipping it", () => {
+    expect(afterSongEnded(setlist, 1, "a")).toBe("load-current");
+    expect(afterSongEnded(setlist, 2, "a")).toBe("load-current");
+    expect(afterSongEnded(setlist, 0, "c")).toBe("load-current");
+  });
+
+  it("does not guess when the song that ended is no longer in the setlist", () => {
+    expect(afterSongEnded(setlist, 2, "removed")).toBe("hold");
+  });
+
+  it("moves on as before when the room did not say which song was playing", () => {
+    expect(afterSongEnded(setlist, 0, undefined)).toBe("advance");
+    expect(afterSongEnded(setlist, 2, undefined)).toBe("finished");
+    expect(afterSongEnded([], -1, undefined)).toBe("finished");
   });
 });
 

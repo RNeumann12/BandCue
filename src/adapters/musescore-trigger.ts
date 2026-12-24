@@ -247,9 +247,10 @@ function Enable-BandCueTarget($proc, $retries, $delayMs) {
   return $false
 }
 
-function Send-BandCueKeys($keys, $gapMs) {
+function Send-BandCueKeys($keys, $gapMs, $fireId) {
   foreach ($key in @($keys)) {
     if (-not $key) { continue }
+    if ($fireId -and (Test-BandCueCancelled $fireId)) { return }
     [System.Windows.Forms.SendKeys]::SendWait($key)
     if ($gapMs -gt 0) { Start-Sleep -Milliseconds $gapMs }
   }
@@ -287,12 +288,45 @@ function Post-BandCueKey($hwnd, $key) {
   }
 }
 
-function Post-BandCueKeys($hwnd, $keys, $gapMs) {
+function Post-BandCueKeys($hwnd, $keys, $gapMs, $fireId) {
   foreach ($key in @($keys)) {
     if ($null -eq $key) { continue }
+    if ($fireId -and (Test-BandCueCancelled $fireId)) { return }
     Post-BandCueKey $hwnd $key
     if ($gapMs -gt 0) { Start-Sleep -Milliseconds $gapMs }
   }
+}
+
+# Requests are read ahead of time, so a Play waiting for its downbeat can still
+# hear that it has been called off. [Console]::In cannot do that: it blocks.
+$script:stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+$script:nextLine = $script:stdin.ReadLineAsync()
+$script:backlog = New-Object System.Collections.Queue
+$script:cancelledId = $null
+
+# The next request line, or $null once Node has closed the pipe.
+function Read-BandCueLine {
+  if ($script:backlog.Count -gt 0) { return $script:backlog.Dequeue() }
+  $line = $script:nextLine.GetAwaiter().GetResult()
+  if ($null -ne $line) { $script:nextLine = $script:stdin.ReadLineAsync() }
+  return $line
+}
+
+# Whether the fire with this id has been called off. Anything else that arrives
+# meanwhile waits its turn in the backlog.
+function Test-BandCueCancelled($fireId) {
+  while ($script:nextLine.IsCompleted) {
+    $line = $script:nextLine.GetAwaiter().GetResult()
+    # Nobody is left who could still want this Play.
+    if ($null -eq $line) { return $true }
+    $script:nextLine = $script:stdin.ReadLineAsync()
+    if ($line.Contains('"cmd":"cancel"')) {
+      $script:cancelledId = ($line | ConvertFrom-Json).fireId
+    } else {
+      $script:backlog.Enqueue($line)
+    }
+  }
+  return ($script:cancelledId -eq $fireId)
 }
 
 function Write-BandCueResponse($response) {
@@ -301,13 +335,15 @@ function Write-BandCueResponse($response) {
 }
 
 while ($true) {
-  $line = [Console]::In.ReadLine()
+  $line = Read-BandCueLine
   if ($null -eq $line) { break }
   $trimmed = $line.Trim()
   if (-not $trimmed) { continue }
   $request = $null
   try { $request = $trimmed | ConvertFrom-Json } catch { $request = $null }
   if ($null -eq $request) { continue }
+  # Too late: the fire it was meant for has already been answered.
+  if ($request.cmd -eq 'cancel') { continue }
 
   $response = [ordered]@{ id = $request.id; ok = $false }
   try {
@@ -370,30 +406,39 @@ while ($true) {
           # Prefix keys (stop, cursor to start of score) run here, inside the
           # lead time, so only the final key is left for the downbeat itself.
           if ($posting) {
-            Post-BandCueKeys $hwnd $request.postKeys $request.gapMs
+            Post-BandCueKeys $hwnd $request.postKeys $request.gapMs $request.id
           } else {
-            Send-BandCueKeys $request.keys $request.gapMs
+            Send-BandCueKeys $request.keys $request.gapMs $request.id
           }
           $response.readyAtLocal = Get-BandCueNow
           $due = [int64]$request.dueLocalAt
+          $cancelled = $false
           while ($true) {
+            # Looked at last thing before the key as well, so a Stop is only too
+            # late once the Play has really gone out.
+            if (Test-BandCueCancelled $request.id) { $cancelled = $true; break }
             $remainingMs = $due - (Get-BandCueNow)
             if ($remainingMs -le 0) { break }
             if ($remainingMs -gt 25) {
-              Start-Sleep -Milliseconds ($remainingMs - 15)
+              # In short naps, to notice a cancel (and the Stop behind it) at once.
+              Start-Sleep -Milliseconds ([Math]::Min(15, $remainingMs - 15))
             } else {
               [System.Threading.Thread]::SpinWait(500)
             }
           }
-          # Stamped before the send so it marks the downbeat itself, matching what
-          # the one-shot path reports.
-          $response.firedAtLocal = Get-BandCueNow
-          if ($posting) {
-            Post-BandCueKey $hwnd $request.postKey
+          if ($cancelled) {
+            $response.error = 'cancelled'
           } else {
-            [System.Windows.Forms.SendKeys]::SendWait($request.key)
+            # Stamped before the send so it marks the downbeat itself, matching what
+            # the one-shot path reports.
+            $response.firedAtLocal = Get-BandCueNow
+            if ($posting) {
+              Post-BandCueKey $hwnd $request.postKey
+            } else {
+              [System.Windows.Forms.SendKeys]::SendWait($request.key)
+            }
+            $response.ok = $true
           }
-          $response.ok = $true
           $response.processId = $script:target.Id
           $response.processName = $script:target.ProcessName
           $response.windowTitle = ($script:target.MainWindowTitle -replace '\\r|\\n', ' ')
@@ -546,7 +591,9 @@ export class MuseScoreTrigger {
     // dialog through real keyboard focus. Posted to the main window it lands in
     // the score view instead, where digits are note durations -- it edits the
     // score. Such a sequence takes the foreground path or fails loudly.
-    allowPost = true
+    allowPost = true,
+    // Aborting it calls the Play off, however much of its wait is left.
+    signal?: AbortSignal
   ): Promise<TriggerFireResult> {
     const wait = Math.max(0, dueLocalAt - Date.now());
     // Posting is preferred and needs no foreground window, but only when every
@@ -566,7 +613,7 @@ export class MuseScoreTrigger {
       retries: this.config.activationRetries,
       delayMs: this.config.activationDelayMs,
       gapMs: this.config.commandGapMs
-    }, timeoutMs ?? wait + 8000);
+    }, timeoutMs ?? wait + 8000, signal);
   }
 
   /** Sends keys immediately (Stop, and any play with no lead time left). */
@@ -583,7 +630,14 @@ export class MuseScoreTrigger {
     }, timeoutMs);
   }
 
-  private request(payload: Record<string, unknown>, timeoutMs: number): Promise<TriggerResponse> {
+  private request(
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<TriggerResponse> {
+    if (signal?.aborted) {
+      return Promise.resolve({ ok: false, error: "cancelled" });
+    }
     if (!this.start()) {
       return Promise.resolve({ ok: false, error: this.startFailureDetail || "trigger-unavailable" });
     }
@@ -605,7 +659,25 @@ export class MuseScoreTrigger {
         resolve({ ok: false, error: "trigger-timeout" });
       }, timeoutMs);
 
-      this.pending.set(id, { resolve, timer });
+      // Answered here rather than by the process, so whatever comes next (a Stop,
+      // usually) does not wait for its reply.
+      const cancel = () => {
+        try {
+          child.stdin.write(`${JSON.stringify({ cmd: "cancel", fireId: id })}\n`);
+        } catch {
+          // The process is gone, and the waiting key with it.
+        }
+        this.settle(id, { ok: false, error: "cancelled" });
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+
+      this.pending.set(id, {
+        resolve: (response) => {
+          signal?.removeEventListener("abort", cancel);
+          resolve(response);
+        },
+        timer
+      });
 
       try {
         child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);

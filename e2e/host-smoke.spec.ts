@@ -253,6 +253,46 @@ test("auto-load and auto-start carry the setlist into the next song", async ({ p
 });
 
 /**
+ * A host who lines up the next song while the band plays: the running song keeps
+ * its own length, and its end loads the song that was picked, not the one after.
+ */
+test("picking the next song early neither ends the running one nor skips a song", async ({ page }) => {
+  await page.goto(`/host?token=${HOST_TOKEN}`);
+  await expect(page.locator("#roomCode")).toHaveText(new RegExp(ROOM_CODE));
+  for (const [title, duration] of [["Early Song A", "0:04"], ["Early Song B", "0:01"], ["Early Song C", "0:01"]]) {
+    await page.fill("#songTitleInput", title);
+    await page.fill("#songDurationInput", duration);
+    await page.click("#setlistSubmitButton");
+    await expect(page.locator("#setlistItems")).toContainText(title);
+  }
+  await page.check("#autoAdvanceToggle");
+  await page.uncheck("#autoStartToggle");
+
+  const makeCurrent = (title: string) => page.locator(".setlist-item", { hasText: title })
+    .getByRole("button", { name: "Make Current" })
+    .click();
+  const transport = async () => (await (await page.request.get("/api/room")).json()).transport;
+
+  await makeCurrent("Early Song A");
+  await expect(page.locator("#currentSongTitle")).toHaveText("Early Song A");
+  await page.click("#armButton");
+  await expect(page.locator("#playButton")).toBeEnabled();
+  await page.click("#playButton");
+  await expect.poll(async () => (await transport()).status, { timeout: 15_000 }).toBe("running");
+  const { startedServerTime } = await transport();
+
+  await makeCurrent("Early Song B");
+  await expect(page.locator("#currentSongTitle")).toHaveText("Early Song B");
+  await expect.poll(async () => (await transport()).status, { timeout: 15_000 }).toBe("stopped");
+  const ended = await transport();
+  expect(ended.stopReason).toBe("auto-duration");
+  expect(ended.scheduledServerTime - startedServerTime).toBeGreaterThan(3_900);
+
+  await expect(page.locator("#autoRunStatus")).toHaveText("Early Song B loaded - press Play when you are ready.", { timeout: 15_000 });
+  await expect(page.locator("#currentSongTitle")).toHaveText("Early Song B");
+});
+
+/**
  * Play waits for every device: a device that has joined but not finished
  * syncing its clock holds Play, the host is told which device, and the
  * explicit override starts without it.

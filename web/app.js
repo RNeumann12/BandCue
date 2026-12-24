@@ -33,6 +33,7 @@ import {
   tempoBlockedReason,
   setlistLoadDecision,
   shouldAdvanceSetlistOnStop,
+  afterSongEnded,
   normalizeAutoRunSettings,
   describeAutoRun,
   collectWarnings,
@@ -250,6 +251,8 @@ const AUTO_START_ANSWER_MS = 5000;
 const PAGE_PROBLEM_REPORT_LIMIT = 3;
 let pageProblemReports = 0;
 let prevTransportStatus = "stopped";
+// The song of the run the last state showed: a stopped transport no longer says.
+let prevTransportSongId;
 let lastStableRoomSignature = "";
 let pendingTimingState;
 let timingRenderTimer;
@@ -1080,6 +1083,7 @@ function renderState(state) {
   renderSetlistScoreBadges(state);
   driveSetlistRun(state);
   prevTransportStatus = state.transport.status;
+  prevTransportSongId = state.transport.song?.id;
 }
 
 function renderVolatileState(state) {
@@ -1929,7 +1933,7 @@ function driveSetlistRun(state) {
   // Advance when a song ends on its own, however it was started -- a manual Play
   // and an auto-started one both hand over to the next song.
   if (autoRun.advance && shouldAdvanceSetlistOnStop(state, prevTransportStatus)) {
-    handleSongFinished();
+    handleSongFinished(prevTransportSongId);
   }
 }
 
@@ -1984,13 +1988,20 @@ function playCurrentSongForRun() {
   setAutoRunStatus(`Starting ${currentSongLabel()}...`);
 }
 
-function handleSongFinished() {
-  if (currentSongIndex >= setlist.length - 1) {
+function handleSongFinished(endedSongId) {
+  const next = afterSongEnded(setlist, currentSongIndex, endedSongId);
+  if (next === "finished") {
     setAutoRunStatus("Setlist finished.");
     return;
   }
+  if (next === "hold") {
+    setAutoRunStatus(`The song that ended is no longer in the setlist - ${currentSongLabel()} is selected.`);
+    return;
+  }
 
-  selectCurrentSong(nextSongIndex(currentSongIndex, setlist.length));
+  if (next === "advance") {
+    selectCurrentSong(nextSongIndex(currentSongIndex, setlist.length));
+  }
   beginLoadingCurrentSong();
 }
 

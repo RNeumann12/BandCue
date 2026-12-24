@@ -241,7 +241,8 @@ Two independent switches sit next to **Arm / Play / Stop** in the host panel and
 until you change them (they are remembered in the host browser):
 
 - **Auto-load next song** (`Ctrl+Alt+R`) — when a song ends by itself, the host makes the next
-  entry current and asks every adapter to load it.
+  entry current and asks every adapter to load it. If you picked another song while the last one was
+  still playing, that one is loaded instead.
 - **Auto-start it** (`Ctrl+Alt+T`) — once that song has loaded, the host also arms and plays it.
   Switch it off to have each song loaded and waiting while you keep the downbeat: the status line
   reads *"… loaded - press Play when you are ready."* This switch only applies to auto-loaded
@@ -249,7 +250,8 @@ until you change them (they are remembered in the host browser):
 
 With both on, the room walks the list hands-free until the final song finishes. End detection uses
 either the song's duration or adapter playback status: if every adapter observed playing reports
-stopped, the room treats that as the end of the song. Songsterr may also report a duration
+stopped, the room treats that as the end of the song. MuseScore reports this through the BandCue
+Bridge plugin; with keyboard control only, give the song a time. Songsterr may also report a duration
 automatically once a song is loaded, and any song can carry a manually entered time. A manual
 **Stop** never advances, and pressing **Stop** while the next song is loading calls off its
 auto-start.

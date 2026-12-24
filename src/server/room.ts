@@ -125,6 +125,11 @@ export class RoomController {
     status: "stopped",
     sequenceId: 0
   };
+  /**
+   * The song the current run was started with. The selected song (`currentSong`)
+   * can move on while it plays; the run's length, tempo and players cannot.
+   */
+  private runSong?: SetlistSong;
   private openSongSequence = 0;
   private currentSong?: CurrentSongState;
   private lastHelixScheduleInfo?: HelixScheduleInfo;
@@ -960,7 +965,7 @@ export class RoomController {
     client.status = nextStatus;
     client.lastSeenAt = now;
     if (songDurationChanged) {
-      this.scheduleAutoStopForCurrentSong();
+      this.scheduleAutoStopForRun();
     }
     const playbackEnded = this.applyAdapterPlaybackToTransport(clientId, now);
     if (statusChanged || songDurationChanged || playbackEnded) {
@@ -1017,7 +1022,7 @@ export class RoomController {
       leaderId: client.id,
       updatedAt: update.updatedAt || now
     };
-    this.scheduleAutoStopForCurrentSong();
+    this.scheduleAutoStopForRun();
     this.notifyPersistedStateChange();
     this.broadcastState();
   }
@@ -1061,8 +1066,8 @@ export class RoomController {
       } else {
         this.currentSong = undefined;
       }
-      this.scheduleAutoStopForCurrentSong();
     }
+    this.scheduleAutoStopForRun();
 
     this.notifyPersistedStateChange();
     this.broadcastState();
@@ -1138,6 +1143,7 @@ export class RoomController {
     }
 
     const playing = request.action === "play" ? this.currentSong?.song : undefined;
+    this.runSong = playing;
     this.transport = playing
       ? {
           ...decision.nextState,
@@ -1353,16 +1359,22 @@ export class RoomController {
         startedServerTime: scheduledServerTime
       };
       this.startPlaybackEndTracking(this.transport.sequenceId);
-      this.scheduleAutoStopForCurrentSong();
+      this.scheduleAutoStopForRun();
       this.broadcastState();
     }, delayMs);
   }
 
-  private scheduleAutoStopForCurrentSong(): void {
+  /**
+   * Times the end of the run from the song that was started, not from whichever
+   * song is selected now: a host lining up the next song while the band plays
+   * must not end the one that is running. Edits to the running song itself (a
+   * corrected length, a duration an adapter just reported) still count.
+   */
+  private scheduleAutoStopForRun(): void {
     this.clearAutoStopTimer();
 
-    const song = this.currentSong?.song;
-    const durationMs = effectiveDurationMs(song?.durationMs, song?.tempoPercent);
+    this.runSong = this.latestVersionOf(this.runSong);
+    const durationMs = effectiveDurationMs(this.runSong?.durationMs, this.runSong?.tempoPercent);
     const startedServerTime = this.transport.startedServerTime;
     if (
       this.transport.status !== "running" ||
@@ -1408,14 +1420,35 @@ export class RoomController {
     }, delayMs);
   }
 
-  /** Whether any connected adapter currently reports that it is still playing. */
+  /** The song as the room knows it now, or as it was when it has left the setlist. */
+  private latestVersionOf(song: SetlistSong | undefined): SetlistSong | undefined {
+    if (!song) {
+      return undefined;
+    }
+    return this.currentSong?.song?.id === song.id
+      ? this.currentSong.song
+      : this.setlist.songs.find((candidate) => candidate.id === song.id) ?? song;
+  }
+
+  /** Whether an adapter that plays this run's song reports that it is still playing. */
   private hasAdapterReportingPlayback(): boolean {
     for (const client of this.clients.values()) {
-      if (client.status?.playback === "playing") {
+      if (client.status?.playback === "playing" && this.playsRunSong(client)) {
         return true;
       }
     }
     return false;
+  }
+
+  /**
+   * Whether the running song uses this client's app. A Songsterr browser has no
+   * part in a MuseScore-only song, so it can neither end that song nor hold it
+   * open. A run without a song counts every player: there is nothing to go by.
+   */
+  private playsRunSong(client: RoomClientSummary): boolean {
+    const app = client.status?.app
+      ?? client.capabilities.find((capability) => capability.canPlay && capability.canStop)?.app;
+    return !this.runSong || (app !== undefined && adapterAppliesToSong(app, this.runSong));
   }
 
   private tempoReadinessError(): string | undefined {
@@ -1468,7 +1501,7 @@ export class RoomController {
           // shouldStopFromPlaybackEnd ignore any that remain not-ready.
           .filter((client) => client.capabilities.some(
             (capability) => capability.canPlay && capability.canStop
-          ))
+          ) && this.playsRunSong(client))
           .map((client) => client.id)
       ),
       playingClientIds: new Set()
@@ -1501,7 +1534,12 @@ export class RoomController {
       this.startPlaybackEndTracking(this.transport.sequenceId);
     }
 
-    const playback = this.clients.get(clientId)?.status?.playback;
+    const client = this.clients.get(clientId);
+    if (!client || !this.playsRunSong(client)) {
+      return false;
+    }
+
+    const playback = client.status?.playback;
     if (playback === "playing") {
       // Also include an adapter that became ready just after the downbeat but
       // demonstrably joined playback during this run.
@@ -1528,19 +1566,32 @@ export class RoomController {
     // Every ready adapter participating in this run must have both actually
     // started and currently report stopped. A disconnected/not-ready adapter
     // no longer participates, and a newly connected idle adapter is not in the
-    // snapshot, so neither can hold the room open forever.
+    // snapshot, so neither can hold the room open forever. The same goes for
+    // one that cannot see playback (a Songsterr browser, MuseScore driven by
+    // keystrokes) and one whose Play failed.
+    let ended = false;
     for (const clientId of tracking.requiredClientIds) {
       const client = this.clients.get(clientId);
-      if (!client || !hasReadyTransportCapability(client)) {
+      const playback = client?.status?.playback;
+      if (
+        !client ||
+        !hasReadyTransportCapability(client) ||
+        playback === undefined ||
+        playback === "unknown" ||
+        playFailed(client, tracking.sequenceId)
+      ) {
         continue;
       }
 
-      if (!tracking.playingClientIds.has(clientId) || client.status?.playback !== "stopped") {
+      if (!tracking.playingClientIds.has(clientId) || playback !== "stopped") {
         return false;
       }
+      ended = true;
     }
 
-    return true;
+    // Somebody has to have seen the end: a player that dropped off the Wi-Fi or
+    // never started is not a song that is over.
+    return ended;
   }
 
   private schedulePlaybackEndStop(now: number): void {
@@ -1580,6 +1631,7 @@ export class RoomController {
       scheduledServerTime: now,
       stopReason: reason
     };
+    this.runSong = undefined;
     this.clearAutoStopTimer();
     this.clearPlaybackEndTracking();
     return true;
@@ -2057,6 +2109,12 @@ function adapterStatusMatchesSong(
   const statusTitle = stripTabSuffix(normalizeSongIdentity(status.title ?? ""));
   const songTitle = stripTabSuffix(normalizeSongIdentity(song.title));
   return Boolean(statusTitle && songTitle && statusTitle === songTitle);
+}
+
+/** Whether the client answered the Play of this run with a failure. */
+function playFailed(client: RoomClientSummary, sequenceId: number): boolean {
+  const command = client.status?.lastCommand;
+  return command?.action === "play" && command.sequenceId === sequenceId && command.status === "failed";
 }
 
 function adapterAppliesToSong(app: AdapterStatus["app"], song: SetlistSong): boolean {

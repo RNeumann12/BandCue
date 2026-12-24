@@ -45,7 +45,7 @@ MuseScore {
 
   title: "BandCue Bridge"
   description: "Starts and stops playback on BandCue's downbeat and opens the band's next song, without a plugin window."
-  version: "2.0"
+  version: "2.1"
   requiresScore: false
 
   /** Bumped whenever the socket protocol gains something the adapter must know about. */
@@ -96,9 +96,16 @@ MuseScore {
   property double verifyFiredAt: 0
   readonly property int verifyTimeoutMs: 2000
   // What the plugin last saw of playback: set once a Play's check sees the
-  // position move, cleared on Stop. "play" toggles, so it must not hit a
-  // running MuseScore.
+  // position move, cleared on Stop and once the position stands still (see
+  // endTimer). "play" toggles, so it must not hit a running MuseScore.
   property bool playbackRunning: false
+  // How long the position has to stand still before the song counts as over.
+  // Long enough that a MuseScore busy for a moment does not end a song.
+  readonly property int endTimeoutMs: 2000
+  // At the very start it takes less: MuseScore lets a song ring out for 3 s
+  // after its last bar and then rewinds, so resting there means it is over.
+  // (Measured in 4.7.2. A repeat does not rewind: the position counts it in.)
+  readonly property int rewoundTimeoutMs: 400
   // The playback-position seek in progress (see seekPlayback).
   property int seekTarget: 1
   property int seekPhase: 0
@@ -161,7 +168,8 @@ MuseScore {
           root.onBridgeMessage(raw)
         }
       })
-      root.sendStatus("stopped")
+      // An adapter restarted mid-song has to hear that the song is still on.
+      root.sendStatus(root.playbackRunning ? "playing" : "stopped")
     })
   }
 
@@ -226,6 +234,9 @@ MuseScore {
       protocol: root.protocolVersion,
       instanceId: root.instanceId,
       canOpenScores: true,
+      // Whether "playing" is taken back when the song ends. Without a readable
+      // position it is not, and the adapter must not rely on it.
+      tracksPlayback: !isNaN(root.playPosition()),
       tempo: {
         requestedPercent: root.requestedTempoPercent,
         appliedPercent: root.tempoState === "applied" ? root.appliedTempoPercent : undefined,
@@ -257,7 +268,11 @@ MuseScore {
 
     if (message.type === "hello") {
       root.lastSong = message.currentSong || null
-      root.applyTempo(message.currentSong)
+      // An adapter that was just restarted may not know the room's song yet;
+      // what is playing keeps its tempo until it does.
+      if (!root.playbackRunning) {
+        root.applyTempo(message.currentSong)
+      }
       // Recorded, not acted on: the `prepare` that follows is the one that knows
       // whether the room is in a state where moving the cursor is welcome.
       root.noteStartMeasure(message)
@@ -561,8 +576,8 @@ MuseScore {
    * went somewhere unexpected.
    *
    * Whether the moment is safe is the *adapter's* call: it follows the room's
-   * transport state, while this plugin only ever learns that playback started,
-   * never that a song ended on its own. A `prepare` that arrives is one the room
+   * transport state, while this plugin only follows playback it started itself,
+   * not what somebody plays by hand. A `prepare` that arrives is one the room
    * says nothing is playing for.
    */
   function prepareStartPoint(message, reason) {
@@ -935,6 +950,39 @@ MuseScore {
       if (!started) {
         root.sendStatus("stopped")
       }
+    }
+  }
+
+  // Watches a running song until it ends. MuseScore tells a plugin nothing when
+  // playback stops -- at the last bar, or because somebody pressed Space -- and
+  // the room moves on to the next song on this word. Judged by the wall clock,
+  // like the downbeat: QML timers run fast inside MuseScore.
+  Timer {
+    id: endTimer
+    interval: 500
+    repeat: true
+    running: root.playbackRunning && !root.dormant
+    property double lastPosition: NaN
+    property double stillSince: 0
+    onRunningChanged: {
+      lastPosition = NaN
+      stillSince = Date.now()
+    }
+    onTriggered: {
+      var position = root.playPosition()
+      var now = Date.now()
+      // An unreadable position (the score was closed) stands still, too.
+      if (!isNaN(position) && position !== lastPosition) {
+        lastPosition = position
+        stillSince = now
+        return
+      }
+      if (now - stillSince < (position === 0 ? root.rewoundTimeoutMs : root.endTimeoutMs)) {
+        return
+      }
+      root.playbackRunning = false
+      root.log("playback ended")
+      root.sendStatus("stopped")
     }
   }
 

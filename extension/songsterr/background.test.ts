@@ -48,6 +48,9 @@ function loadBackground(
   const inPageNavs: string[] = [];
   // Transport messages the background handed to the content script.
   const transportMessages: Array<Record<string, unknown>> = [];
+  // The tab each of those went to, and every tempo a tab was asked to set.
+  const transportTabIds: number[] = [];
+  const tempoMessages: number[] = [];
   // Request ids the background stamped on each in-page switch, so a test can
   // answer a specific one the way the content script does.
   const inPageNavRequestIds: number[] = [];
@@ -113,7 +116,13 @@ function loadBackground(
         }
         if (message?.type === "bandcueTransport") {
           transportMessages.push({ ...message });
+          transportTabIds.push(id);
           return { ok: true, startMeasure: (message as { startMeasure?: number }).startMeasure };
+        }
+        if (message?.type === "bandcueSetTempo") {
+          const appliedPercent = (message as { tempoPercent?: number }).tempoPercent ?? 100;
+          tempoMessages.push(appliedPercent);
+          return { ok: true, requestedPercent: appliedPercent, appliedPercent };
         }
         return { ok: true };
       },
@@ -254,6 +263,8 @@ function loadBackground(
     inPageNavAudioPrimes,
     reloadedTabs,
     transportMessages,
+    transportTabIds,
+    tempoMessages,
     deliverServerMessage,
     emitOnCurrentSocket,
     sendRuntimeMessage,
@@ -275,7 +286,7 @@ describe("content script recovery", () => {
     });
 
     expect(reloadedTabs).toEqual([7]);
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
   });
 });
 
@@ -818,16 +829,16 @@ describe("downbeat never navigates or reloads", () => {
   // tab. It must never navigate or create one -- the pre-open at count-in start
   // owns that. Re-navigating here reloads the page on the downbeat and throws the
   // band out of sync, even when the tab is technically a Songsterr tab.
-  it("dispatches play to an existing Songsterr tab without re-navigating it", async () => {
-    const { context, created, updated } = loadBackground([
-      { id: 1, url: SONG_A, windowId: 1 }
+  it("dispatches play to the tab on the song without re-navigating it", async () => {
+    // Songsterr rewrites the slug and adds a track suffix, so the tab's address
+    // never matches the room's exactly. Only the song id counts.
+    const { context, created, updated, transportMessages } = loadBackground([
+      { id: 1, url: "https://www.songsterr.com/a/wsa/another-slug-bass-tab-s200t3", windowId: 1 }
     ]);
 
-    // The pre-open already handled SONG_B; the downbeat runs against whatever tab
-    // exists. Even though tab 1's URL does not exactly match SONG_B, it must not
-    // be reloaded.
     await context.sendTransportToSongsterr("play", 1, { songsterrUrl: SONG_B });
 
+    expect(transportMessages.map((message) => message.action)).toEqual(["play"]);
     expect(created).toHaveLength(0);
     expect(updated.filter((u) => u.url)).toHaveLength(0);
   });
@@ -841,6 +852,149 @@ describe("downbeat never navigates or reloads", () => {
 
     expect(created).toHaveLength(0);
     expect(updated.filter((u) => u.url)).toHaveLength(0);
+  });
+});
+
+describe("Play only reaches a tab that shows the song", () => {
+  const play = (song: unknown, sequenceId = 1, inMs = 200) => `handleTransportCommand({ action: "play",
+    sequenceId: ${sequenceId}, scheduledServerTime: Date.now() + ${inMs}, resetBeforePlay: true,
+    currentSong: { song: ${JSON.stringify(song)} } })`;
+  const stop = (song: unknown, sequenceId = 2) => `handleTransportCommand({ action: "stop",
+    sequenceId: ${sequenceId}, scheduledServerTime: Date.now(), currentSong: { song: ${JSON.stringify(song)} } })`;
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it("stays silent for a song the band plays from another app, and says nothing about it", async () => {
+    const { evaluate, transportMessages, created, updated } = loadBackground([{ id: 1, url: SONG_A, windowId: 1 }]);
+    evaluate("serverOffsetMs = 0");
+
+    evaluate(play({ id: "m", title: "Score", sourceType: "musescore", source: "score.mscz" }));
+    await wait(300);
+
+    expect(transportMessages).toHaveLength(0);
+    expect(created).toHaveLength(0);
+    expect(updated).toHaveLength(0);
+    expect(evaluate("latestCommand")).toBeUndefined();
+    // The Play still counts as seen, so the next roomState does not replay it.
+    expect(evaluate("lastTransportSequenceId")).toBe(1);
+  });
+
+  it("calls off an earlier Play when the next one is not for this app", async () => {
+    const { evaluate, transportMessages } = loadBackground([{ id: 1, url: SONG_A, windowId: 1 }]);
+    evaluate("serverOffsetMs = 0; adaptiveDispatchLeadMs = 0");
+
+    evaluate(play({ songsterrUrl: SONG_A }, 1, 150));
+    evaluate(play({ sourceType: "musescore", source: "score.mscz" }, 3, 150));
+    await wait(300);
+
+    expect(transportMessages).toHaveLength(0);
+  });
+
+  it("still passes a Stop on for a song of another app", async () => {
+    const { evaluate, transportMessages } = loadBackground([{ id: 1, url: SONG_A, windowId: 1 }]);
+    evaluate("serverOffsetMs = 0");
+
+    evaluate(stop({ sourceType: "musescore", source: "score.mscz" }));
+    await wait(100);
+
+    expect(transportMessages.map((message) => message.action)).toEqual(["stop"]);
+  });
+
+  it("reports a tab that is on another song instead of playing it", async () => {
+    // Auto-open is off on this machine, so nothing brings the tab to the song.
+    const { evaluate, transportMessages } = loadBackground(
+      [{ id: 1, url: SONG_A, windowId: 1 }],
+      { stored: { suppressAutoOpen: true } }
+    );
+    evaluate("serverOffsetMs = 0; suppressAutoOpen = true");
+
+    evaluate(play({ songsterrUrl: SONG_B }, 1, 150));
+    await wait(350);
+
+    expect(transportMessages).toHaveLength(0);
+    expect(evaluate("latestCommand")).toMatchObject({ action: "play", sequenceId: 1, status: "failed" });
+    expect(evaluate("latestCommand.detail")).toContain("another song");
+  });
+
+  it("hands the Play over as soon as a switching tab reaches the song", async () => {
+    const tab = { id: 1, url: SONG_A, windowId: 1 };
+    const { context, evaluate, transportMessages } = loadBackground([tab]);
+    evaluate("lastTransportSequenceId = 1");
+    const dueLocalAt = Date.now() + 1500;
+
+    const sent = context.sendTransportToSongsterr("play", 1, { songsterrUrl: SONG_B }, true, dueLocalAt);
+    await wait(100);
+    expect(transportMessages).toHaveLength(0);
+    tab.url = SONG_B_BASS;
+    await sent;
+
+    expect(transportMessages).toHaveLength(1);
+    expect(Date.now()).toBeLessThan(dueLocalAt - 500);
+  });
+
+  it("gives up a Play that a Stop overruled while its tab was still loading", async () => {
+    const tab = { id: 1, url: SONG_A, windowId: 1 };
+    const { context, evaluate, transportMessages } = loadBackground([tab]);
+    evaluate("lastTransportSequenceId = 1");
+
+    const sent = context.sendTransportToSongsterr("play", 1, { songsterrUrl: SONG_B }, true, Date.now() + 400);
+    evaluate("lastTransportSequenceId = 2");
+    tab.url = SONG_B;
+    await sent;
+
+    expect(transportMessages).toHaveLength(0);
+  });
+
+  it("stops the tab that is playing after the host has selected the next song", async () => {
+    // The member already has the next song open in a second tab.
+    const { evaluate, transportTabIds } = loadBackground([
+      { id: 1, url: SONG_A, windowId: 1 },
+      { id: 2, url: SONG_B, windowId: 1 }
+    ]);
+    evaluate("serverOffsetMs = 0; adaptiveDispatchLeadMs = 0");
+
+    evaluate(play({ songsterrUrl: SONG_A }, 1, 20));
+    await wait(120);
+    expect(transportTabIds).toEqual([1]);
+    evaluate(stop({ songsterrUrl: SONG_B }));
+    await wait(120);
+
+    expect(transportTabIds.slice(1).sort()).toEqual([1, 2]);
+  });
+});
+
+describe("the next song's tempo waits for the running song to end", () => {
+  const song = (id: string, url: string, tempoPercent?: number) => ({ id, title: id, sourceType: "songsterr", source: url, tempoPercent });
+  const running = song("a", SONG_A);
+  const next = song("b", SONG_B, 80);
+  const state = (transport: Record<string, unknown>, current: unknown) => ({
+    type: "roomState", clients: [], transport: { sequenceId: 0, ...transport }, currentSong: { song: current }
+  });
+
+  it.each(["scheduled", "running"])("leaves the tab's speed alone while a song is %s", async (status) => {
+    const { deliverServerMessage, emitOnCurrentSocket, tempoMessages, evaluate } = loadBackground([
+      { id: 1, url: SONG_A, windowId: 1 }
+    ]);
+    await deliverServerMessage(state({ status: "stopped" }, running));
+    tempoMessages.length = 0;
+
+    await emitOnCurrentSocket(state({ status, action: "play", song: { id: "a" } }, next));
+    expect(tempoMessages).toEqual([]);
+
+    await emitOnCurrentSocket(state({ status: "stopped", stopReason: "auto-duration" }, next));
+    expect(tempoMessages).toEqual([80]);
+    evaluate("disconnectByUser()");
+  });
+
+  it("applies a tempo change to the song that is running", async () => {
+    const { deliverServerMessage, emitOnCurrentSocket, tempoMessages, evaluate } = loadBackground([
+      { id: 1, url: SONG_A, windowId: 1 }
+    ]);
+    await deliverServerMessage(state({ status: "stopped" }, running));
+    tempoMessages.length = 0;
+
+    await emitOnCurrentSocket(state({ status: "running", action: "play", song: { id: "a" } }, song("a", SONG_A, 90)));
+    expect(tempoMessages).toEqual([90]);
+    evaluate("disconnectByUser()");
   });
 });
 

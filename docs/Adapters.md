@@ -89,11 +89,17 @@ Build a distributable zip with `npm run package:extension`.
   track-agnostic key (slug- and `t<n>`-agnostic) plus any explicit alternate URLs, so a member
   already on the current song is **never** reloaded onto the host's instrument. The choice is
   persisted per-machine in `chrome.storage.local`.
-- **Stop** is no-op when playback already appears stopped, and **never** uses a Space-key
+- **Play** only ever goes to a tab that is on the current song, by song id. A song without a
+  Songsterr source is ignored. When no tab gets to the song by the downbeat (auto-open is off, or the
+  page is still loading), the Play fails with *"Songsterr is open on another song"* rather than
+  playing that one into the band.
+- **Stop** goes to the current song's tab and to every tab the last Play went to. It
+  is no-op when playback already appears stopped, and **never** uses a Space-key
   fallback (which on Songsterr is a toggle and could restart play). It only pauses active media
   elements or clicks a confidently-labelled pause/stop control.
 - **Per-song tempo** is applied through Songsterr's visible playback-speed control while loading
-  and verified before Play. Paywalls or changed layouts are reported instead of starting at the
+  and verified before Play. When the next song is selected while one is still running, its tempo
+  waits until the transport has stopped. Paywalls or changed layouts are reported instead of starting at the
   wrong speed. Changing speed is a **Songsterr Plus** feature, so on a free account the speed panel
   never opens — a song at the default **100%** plays anyway (that is what Songsterr already does),
   while any other tempo is refused, naming Plus as the reason. The current speed is read from the
@@ -223,9 +229,13 @@ The helper detects a MuseScore window, confirms Windows made it foreground, then
   reports measure 1, which the host shows as a mismatch. Keep MuseScore in front on the machine
   that plays from it, or expect that fallback.
 
-The host page shows the active MuseScore window title, whether playback is inferred playing or
-stopped from the last successful command, and a visible failure if Windows could not activate the
-MuseScore window.
+The host page shows the active MuseScore window title, the playback state, and a visible failure if
+Windows could not activate the MuseScore window. Keys only go one way: after a Play the state is
+`unknown`, because nothing tells the helper when the song ends. The room then goes by the song's
+length, so give a MuseScore song a time when you use auto-load without the bridge plugin.
+
+A Play for a song that does not use MuseScore is ignored, whatever score is open. A Stop is always
+carried out.
 
 The resident MuseScore Bridge also applies the current song's playback multiplier without editing
 score tempo markings. Non-100% songs are blocked when only the keyboard fallback is active.
@@ -294,6 +304,15 @@ no longer go unnoticed. The plugin also reports `playReady` (MuseScore's `isPlay
 it is true, the helper reports MuseScore as not ready, and an `open` only finishes once the new
 score's sounds have loaded: measured 0.7–1.1 s after the score opened.
 
+**And it notices when the song ends** (since 2.1). MuseScore tells a plugin nothing when playback
+stops, so while a song runs the plugin looks at the position twice a second. MuseScore 4.7 lets every
+song ring out for 3 s after its last bar and then rewinds to the start. Once the position rests there,
+the plugin reports `playback: "stopped"`, and the room ends the song: about 4 s after the last bar.
+Anywhere else it has to stand still for 2 s. Pausing MuseScore by hand looks like that and ends the
+song, too. The plugin says that it does this with `tracksPlayback`. From
+one that does not (2.0, or a MuseScore whose position cannot be read) the helper passes `playing` on
+as `unknown`, so the song's length still ends it.
+
 **Downbeats are timed by the wall clock.** A QML `Timer` runs on Qt Quick's animation clock, and
 inside MuseScore that clock ran up to twice as fast as real time: a Play due in 1.5 s fired after
 0.6 s. The plugin's timer now only decides when to look at `Date.now()`, and it waits out the last
@@ -361,23 +380,26 @@ That socket API reports nothing when a connection drops, so the helper **pings**
 plugin once a second and the plugin reconnects after 4 s without hearing from it — restarting the
 helper no longer means restarting the plugin (measured: re-attached 0.34 s after the helper came
 back). The helper in turn drops a plugin silent for 6 s. Only the first plugin to attach takes
-commands; any later copy is sent `retire` at once, so two copies can never both start playback.
+commands; any later copy is sent `retire` at once, so two copies can never both start playback. A
+connection counts once it has sent its first message, which the plugin does right after connecting:
+an attempt it has given up on can still get through, but never speaks. `status` carries the plugin's
+`instanceId`, so the same plugin on a new connection takes over from its old one.
 (The plugin could listen instead, but MuseScore's plugin WebSocket *server* binds every network
 interface, which would put score control on the LAN.)
 
 | Direction | Message | Meaning |
 | --- | --- | --- |
-| → plugin | `hello` | `{ fallbackMs, startMeasure, currentSong }` on connect |
+| → plugin | `hello` | `{ fallbackMs, startMeasure, currentSong }`, the answer to a new connection's first message |
 | → plugin | `ping` | once a second; what the plugin's reconnect watches |
 | → plugin | `command` | `{ sequenceId, action, dueLocalAt, resetBeforePlay, startMeasure, currentSong }` |
 | → plugin | `open` | `{ sequenceId, path, scoreName, startMeasure, currentSong }` — change songs in this window |
-| → plugin | `song` | the current song changed: `{ startMeasure, currentSong }` |
+| → plugin | `song` | the current song changed: `{ startMeasure, currentSong }`. The plugin sets its tempo at once, so while another song runs the helper holds this back until it has ended |
 | → plugin | `prepare` | `{ startMeasure, reason, currentSong }` — park the cursor there now, no downbeat involved |
 | → plugin | `retire` | stop for good: another copy is attached, or the helper is replacing this MuseScore |
 | → adapter | `claim` | stops the keyboard fallback (or, for `open`, the new-MuseScore fallback) from also running |
 | → adapter | `result` | `{ sequenceId, status, playback, detail, startMeasure, reason, receivedAt, firedAt }` |
 | → adapter | `playbackCheck` | `{ sequenceId, started, afterMs, detail }`: whether a Play really started |
-| → adapter | `status` | `{ ready, playReady, title, playback, version, canOpenScores }`; also the keep-alive, every 2 s |
+| → adapter | `status` | `{ ready, playReady, title, playback, version, instanceId, canOpenScores, tracksPlayback }`; also the keep-alive, every 2 s |
 
 **Start measures belong to the plugin while it is attached.** A claim suppresses the keyboard path,
 including the Find / Go to typing that jumps to a measure, so the plugin does the jump itself. It
@@ -395,9 +417,9 @@ The `prepare` message keeps that walk off the critical path. The adapter sends i
 room's intent is already known and nothing is waiting on a beat — the bridge connected, the score
 opened, the current song changed, the host armed, playback stopped — so by the time a Play arrives
 the cursor is normally already on the right bar, visibly, and the downbeat only has to start
-playback. The adapter never sends it while the transport is running: the plugin sees playback start
-but never sees a song end on its own, so only the adapter can tell a quiet moment from a song in
-progress. The Play re-selects anyway, so a `prepare` that never arrived costs correctness nothing —
+playback. The adapter never sends it while the transport is running, or before it knows whether it
+is: the plugin only follows playback it started itself, so only the adapter can tell a quiet moment
+from a song in progress. The Play re-selects anyway, so a `prepare` that never arrived costs correctness nothing —
 and a click in the score between arming and Play cannot move where the song starts.
 
 These route through the same handlers as the HTTP endpoints, so the two transports cannot drift
@@ -507,7 +529,7 @@ state instead of relying on simulated keystrokes.
 | `GET /commands` | Queued/claimed BandCue commands, soonest first. Each carries `sequenceId`, `action`, `dueLocalAt`, `scheduledServerTime`, `resetBeforePlay`, `startMeasure` (absent means "from the top"), and the current MuseScore song. |
 | `POST /commands/{sequenceId}/claim` | Claim a command (body `{ "controlPath": "musescore-plugin" }`). |
 | `POST /commands/{sequenceId}/result` | Report the outcome (`{ "status": "succeeded", "playback": "playing", "title": "…", "controlPath": "…", "startMeasure": 8 }`). Report `startMeasure` for a play so the host knows the jump was honored; without it the helper reports measure 1 and the host warns. |
-| `POST /status` | Push status to the helper (`{ "ready": true, "title": "…", "playback": "playing" }`). |
+| `POST /status` | Push status to the helper (`{ "ready": true, "title": "…", "playback": "playing" }`). Repeat it at least every 5 s while playing: `playing` holds the room open past the song's length, so it only counts while somebody keeps saying it. |
 
 **Example flow** (PowerShell):
 
@@ -555,6 +577,11 @@ work around the cue:
 | Room **arms** (`resolve`) | Scan for the MuseScore window and cache it | 16–100 ms |
 | Lead time (`fire`) | Post the stop/reset prefix into MuseScore's queue | 248–436 ms of a 550 ms lead |
 | Downbeat | Post the Play key | 1–21 ms off the downbeat |
+
+A Stop during the count-in calls the Play off. The trigger reads its input ahead while it waits for
+the downbeat, so a `cancel` for the running `fire` reaches it within ~15 ms: the Play key is never
+sent, and the Stop behind it goes out at once (measured 3–18 ms, up to 20 ms before the downbeat).
+The shell-per-command path is simply ended before it sends its key.
 
 Requests are newline-delimited JSON over the process's stdin/stdout, correlated by id. The lead
 this path asks of the room (`requiredLeadMs`) is therefore **550 ms**, not the ~2.3 s the

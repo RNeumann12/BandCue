@@ -99,6 +99,21 @@ describe("buildTriggerScript", () => {
     expect(finalKeyAt).toBeGreaterThan(waitAt);
   });
 
+  it("listens for a cancel until the key goes out, and never sends the key after one", () => {
+    const script = buildTriggerScript(config);
+    const waitAt = script.indexOf("$due = [int64]$request.dueLocalAt");
+    const cancelAt = script.indexOf("if (Test-BandCueCancelled $request.id) { $cancelled = $true; break }");
+    const dueAt = script.indexOf("if ($remainingMs -le 0) { break }");
+    const finalKeyAt = script.indexOf("SendKeys]::SendWait($request.key)");
+
+    expect(cancelAt).toBeGreaterThan(waitAt);
+    // Checked before the "is it time?" test, so the last look is right at the key.
+    expect(cancelAt).toBeLessThan(dueAt);
+    expect(script.slice(dueAt, finalKeyAt)).toContain("if ($cancelled) {");
+    // A blocking read would leave the cancel unread until the downbeat.
+    expect(script).not.toContain("[Console]::In.ReadLine()");
+  });
+
   it("stamps the fire time before sending the key, so it marks the downbeat", () => {
     const script = buildTriggerScript(config);
     const stampAt = script.indexOf("$response.firedAtLocal = Get-BandCueNow");
@@ -217,6 +232,46 @@ describe("MuseScoreTrigger", () => {
 
     void trigger.sendKeys(["{ESC}", "^f", "8", "{ENTER}"], undefined, false);
     expect(fake.requests()[1]).toMatchObject({ post: false });
+  });
+
+  it("calls a waiting Play off, and answers at once so the Stop behind it is not held up", async () => {
+    const fake = createFakeProcess();
+    const trigger = new MuseScoreTrigger(config, undefined, () => fake.child);
+    const play = new AbortController();
+
+    const fired = trigger.fire(["{ESC}"], " ", Date.now() + 5000, undefined, true, play.signal);
+    play.abort();
+    void trigger.sendKeys(["{ESC}"]);
+
+    await expect(fired).resolves.toMatchObject({ ok: false, error: "cancelled" });
+    const [fire, cancel, stop] = fake.requests();
+    expect(cancel).toEqual({ cmd: "cancel", fireId: fire.id });
+    expect(stop).toMatchObject({ cmd: "keys" });
+    // The process stays warm for the next Play, and its late reply is ignored.
+    expect(trigger.running).toBe(true);
+    fake.reply({ id: fire.id, ok: false, error: "cancelled" });
+  });
+
+  it("does not hand over a Play that was called off before it got here", async () => {
+    const fake = createFakeProcess();
+    const trigger = new MuseScoreTrigger(config, undefined, () => fake.child);
+
+    await expect(trigger.fire([], " ", Date.now() + 5000, undefined, true, AbortSignal.abort()))
+      .resolves.toMatchObject({ ok: false, error: "cancelled" });
+    expect(fake.requests()).toHaveLength(0);
+  });
+
+  it("does not cancel a Play that has already been answered", async () => {
+    const fake = createFakeProcess();
+    const trigger = new MuseScoreTrigger(config, undefined, () => fake.child);
+    const play = new AbortController();
+
+    const fired = trigger.fire([], " ", Date.now(), undefined, true, play.signal);
+    fake.reply({ id: fake.requests()[0].id, ok: true, firedAtLocal: Date.now() });
+    await fired;
+    play.abort();
+
+    expect(fake.requests()).toHaveLength(1);
   });
 
   it("falls back to typing keys when posting is disabled", async () => {
